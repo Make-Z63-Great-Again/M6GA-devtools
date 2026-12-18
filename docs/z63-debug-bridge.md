@@ -58,7 +58,14 @@ data 最多 768 B。
 
 统一使用脱敏包装脚本；显式执行才打开 USB，`import` 不会连接相机。
 
+Windows 不强制依赖 `comtypes`：`host/ptp_wpd.py` 优先尝试 comtypes，不可用或
+当前线程 COM 模式不兼容时自动回退到纯 `ctypes` 的 WPD COM vtable 驱动
+（`PortableDeviceApi.dll` / `PortableDeviceTypes.dll` + `CfgMgr32` 枚举）。
+可用 `FENESTRA_WPD_BACKEND=ctypes` 或 `comtypes` 强制路径。`diagnose` 只枚举
+WPD 接口并报告后端/选择/提示，不打开相机。
+
 ```powershell
+.\scripts\z63_debug_cli.ps1 diagnose --json
 .\scripts\z63_debug_cli.ps1 status --json
 .\scripts\z63_debug_cli.ps1 registers --json
 .\scripts\z63_debug_cli.ps1 modules --json
@@ -73,6 +80,12 @@ data 最多 768 B。
 .\scripts\z63_debug_cli.ps1 config-set --key 0 --value 1 --json
 .\scripts\z63_debug_cli.ps1 probe-write --offset 0 --hex aabbccdd --json
 .\scripts\z63_debug_cli.ps1 probe-read --offset 0 --length 4 --json
+.\scripts\z63_debug_cli.ps1 pipeline --keys menu,right,ok,back `
+  --module cfgmenu --key-delay 0.2 --report build\pipeline.json --json
+.\scripts\z63_debug_cli.ps1 watch --interval 1 --cycles 5 `
+  --color auto --jsonl build\watch.jsonl
+.\scripts\z63_debug_cli.ps1 tail-log --after 0 --interval 0.5 `
+  --reconnect-delay 2 --jsonl -
 ```
 
 Linux/macOS：
@@ -154,6 +167,18 @@ scripts/z63_debug_cli.sh status --json
 
 `write-memory`、`flash-erase`、`nor-write`、`nor-erase`、`nand-write`、
 `nand-erase` 同样被拒绝；不要尝试用 `probe-write` 或任何参数绕过此边界。
+
+`pipeline` 是一次性受控测试流：状态/门禁检查、白名单按键序列、目标模块
+关闭/开启并恢复初始状态、`GATE.CFG` 单键读写回读与恢复、256 B probe
+写入/回读/恢复、全模块健康 smoke、最终状态检查。独立步骤失败会保留在 JSON
+报告中并继续其余步骤；`--report` 只能写新文件。
+
+`watch` 和 `tail-log` 默认输出人类可读行，在终端可高亮变化；`--jsonl <新文件>`
+额外写逐行 flush 的 JSONL，`--jsonl -` 让标准输出只含 JSONL。每行包含
+`stream`、`event`（connected/disconnected/sample/log/stopped）以及明确的
+Flash/NOR/NAND/NVM/firmware/arbitrary-write false 标志；连接断开会自动重连，
+`--cycles N` 用于脚本化有限采样，Ctrl+C 输出 `stopped/interrupted` 并以 130
+退出。`watch` 仅读取状态/模块/菜单快照，`tail-log` 仅续读日志 cursor。
 
 ## 构建与验证
 

@@ -42,21 +42,32 @@ FILES = (
     "tests/fixtures/glyph_manifest.json",
     "tests/fixtures/ui.json",
     "tests/fixtures/ui_with_findings.json",
+    "tests/test_debug_cli_smoke.py",
+    "tests/test_debug_trace_analyzer.py",
     "tests/test_fenestra_new_wlm.py",
     "tests/test_fenestra_ui_lint.py",
     "tests/test_hif_reader.py",
+    "tests/test_media_meta_validator.py",
+    "tests/test_nef_xmp_sidecar_tool.py",
     "tests/test_public_devtools.py",
     "tests/test_stock_zh_glyph_guard.py",
+    "tests/test_ptp_client.py",
     "tests/test_w2_memory_map_audit.py",
     "tests/test_w5_zh.py",
+    "tests/test_wlm_binding_audit.py",
+    "tests/test_z63_debug_stream.py",
     "tools/check_public_sanitization.py",
+    "tools/debug_trace_analyzer.py",
     "tools/export_devtools_bundle.py",
     "tools/fenestra_new_wlm.py",
     "tools/fenestra_ui_lint.py",
     "tools/hif_reader.py",
+    "tools/media_meta_validator.py",
+    "tools/nef_xmp_sidecar_tool.py",
     "tools/stock_zh_glyph_guard.py",
     "tools/verify_c201_ptp_preimages.py",
     "tools/w2_memory_map_audit.py",
+    "tools/wlm_binding_audit.py",
     "tools/zh_font_bench.py",
     "tools/zh_layout_stress.py",
 )
@@ -72,9 +83,10 @@ public `Z63-Ultra/fenestra-devtools` layout.
   devtools guides, including stage-6 `[0x41800000, 0x451f8fff]`, `flags=0x3`,
   native-menu bit 9 and MiSans coverage rules.
 - `docs/z63-debug-bridge.md`: controlled debug bridge manual and `--json`
-  examples.
+  examples, including `diagnose`, `pipeline`, `watch` and `tail-log`.
 - `host/`: read-only PTP client, controlled debug CLI and C2.01 preimage
   profiles.
+- `host/ptp_wpd.py`: comtypes WPD client with pure-ctypes COM vtable fallback.
 - `scripts/`: sanitized PowerShell and shell wrappers for the debug CLI.
 - `skills/`: four reusable Agent `SKILL.md` workflows.
 - `tools/`: offline HIF/UI/memory-map/preimage checks.

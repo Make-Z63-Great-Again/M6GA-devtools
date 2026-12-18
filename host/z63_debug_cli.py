@@ -6,10 +6,12 @@ commands. Flash/NOR/NAND, internal NVM, firmware loading and arbitrary memory
 writes are not exposed by the protocol or CLI.
 """
 import argparse
+import difflib
 import hashlib
 import json
 from pathlib import Path
 import struct
+import sys
 import time
 
 from ptp_client import Client
@@ -141,7 +143,7 @@ class DebugBridgeClient:
         if len(data) != 56:
             raise ValueError("debug bridge status length differs")
         values = struct.unpack("<14I", data)
-        if values[0] != PROTOCOL_VERSION or values[1] != 0 or values[2] > 1:
+        if values[0] != PROTOCOL_VERSION or values[1] != 0:
             raise ValueError("debug bridge endpoint is not controlled protocol v2")
         return {
             "protocol": values[0],
@@ -268,6 +270,15 @@ class DebugBridgeClient:
             else:
                 break
         return {"after": after, "last_sequence": last, "dropped": dropped, "records": records}
+
+    def watch_snapshot(self):
+        listing = self.modules()
+        return {
+            "status": self.status(),
+            "modules": listing["modules"],
+            "module_total": listing["total"],
+            "menu": self.menu(),
+        }
 
     def menu(self):
         data, _ = self._request(MENU)
@@ -469,6 +480,166 @@ class DebugBridgeClient:
             "readback_verified": True,
         }
 
+    def pipeline(self, keys=("menu", "right", "ok", "back"), module="cfgmenu",
+                 key_delay=0.2, probe_pattern=None):
+        keys = tuple(str(code).strip().lower() for code in keys)
+        if not keys or any(code not in KEY_CODES for code in keys):
+            raise ValueError("pipeline requires a non-empty whitelist key sequence")
+        if not 0.0 <= float(key_delay) <= 5.0:
+            raise ValueError("pipeline key delay must be 0..5 seconds")
+        key_delay = float(key_delay)
+        pattern = (bytes(probe_pattern) if probe_pattern is not None else
+                   bytes((index * 73 + 19) & 0xFF for index in range(PROBE_BYTES)))
+        if len(pattern) != PROBE_BYTES:
+            raise ValueError(f"pipeline probe pattern must be exactly {PROBE_BYTES} bytes")
+        report = {
+            "pipeline": "z63-debug-remote-pipeline/v1",
+            "ok": False,
+            "safe_write_scope": "controlled_ram_and_gate_cfg_only",
+            "flash_write_enabled": False,
+            "nvm_write_enabled": False,
+            "firmware_write_enabled": False,
+            "nor_write_enabled": False,
+            "nor_erase_enabled": False,
+            "nand_write_enabled": False,
+            "nand_erase_enabled": False,
+            "arbitrary_memory_write_enabled": False,
+            "key_delay_s": key_delay,
+            "steps": [],
+        }
+
+        def record(name, action):
+            try:
+                detail = action()
+                report["steps"].append({"name": name, "passed": True, "detail": detail})
+                return True
+            except Exception as error:
+                report["steps"].append({
+                    "name": name,
+                    "passed": False,
+                    "error": {"type": type(error).__name__, "message": str(error)},
+                })
+                return False
+
+        def require_ready():
+            current = self.status()
+            if not current["attached"] or not current["enabled"]:
+                raise RuntimeError("debug bridge is not attached/enabled; enable USB debug in Fenestra")
+            if not current["preimage_ok"]:
+                raise RuntimeError("debug bridge preimage check failed; bridge is fail-closed")
+            if not current["write_enabled"]:
+                raise RuntimeError("controlled debug writes are unavailable in the current session")
+            return current
+
+        def key_sequence():
+            acknowledgements = []
+            for code in keys:
+                acknowledgements.append(self.key(code))
+                if key_delay:
+                    time.sleep(key_delay)
+            return {"codes": list(keys), "acknowledgements": acknowledgements}
+
+        def module_toggle():
+            entry = self.resolve_module(module)
+            initial_check = self.run_test(entry["file"])["checks"][0]
+            initially_enabled = bool(initial_check["runtime_enabled"])
+            toggles = []
+            for desired in ("off", "on"):
+                acknowledgement = self.toggle(entry["file"], desired)
+                toggles.append(acknowledgement)
+                if acknowledgement["enabled"] != (desired == "on"):
+                    raise RuntimeError(f"module {entry['file']} toggle readback differs")
+            if not initially_enabled:
+                restored = self.toggle(entry["file"], "off")
+                toggles.append(restored)
+                if restored["enabled"]:
+                    raise RuntimeError(f"module {entry['file']} did not restore paused state")
+            return {
+                "module": entry["file"],
+                "initial_enabled": initially_enabled,
+                "final_enabled": initially_enabled,
+                "toggles": toggles,
+            }
+
+        def config_roundtrip():
+            words = []
+            for key in range(CONFIG_SLOTS):
+                initial = self.config_get(key)["value"]
+                written = 0 if initial else 1
+                failure = None
+                readback = None
+                try:
+                    set_result = self.config_set(key, written)
+                    if set_result["value"] != written:
+                        raise RuntimeError(f"config word {key} write readback differs")
+                    readback = self.config_get(key)["value"]
+                    if readback != written:
+                        raise RuntimeError(f"config word {key} get differs from write")
+                except Exception as error:
+                    failure = error
+                restore_result = self.config_set(key, initial)
+                restored = self.config_get(key)["value"]
+                if restore_result["value"] != initial or restored != initial:
+                    raise RuntimeError(f"config word {key} restore differs")
+                if failure is not None:
+                    raise failure
+                words.append({
+                    "key": key,
+                    "initial": initial,
+                    "written": written,
+                    "readback": readback,
+                    "restored": restored,
+                })
+            return {
+                "key": GATE_CFG_KEY,
+                "storage": "A:\\FENESTRA\\GATE.CFG",
+                "words": words,
+            }
+
+        def probe_roundtrip():
+            original = self.probe_read(0, PROBE_BYTES)
+            failure = None
+            readback = None
+            try:
+                self.probe_write(0, pattern)
+                readback = self.probe_read(0, PROBE_BYTES)
+                if readback != pattern:
+                    raise RuntimeError("256-byte probe readback differs from written pattern")
+            except Exception as error:
+                failure = error
+            self.probe_write(0, original)
+            restored = self.probe_read(0, PROBE_BYTES)
+            if restored != original:
+                raise RuntimeError("probe contents were not restored after round-trip")
+            if failure is not None:
+                raise failure
+            return {
+                "bytes": PROBE_BYTES,
+                "written_sha256": hashlib.sha256(pattern).hexdigest(),
+                "readback_sha256": hashlib.sha256(readback).hexdigest(),
+                "initial_sha256": hashlib.sha256(original).hexdigest(),
+                "restored_sha256": hashlib.sha256(restored).hexdigest(),
+                "roundtrip": True,
+                "restored": True,
+            }
+
+        def health_smoke():
+            result = self.run_test("all")
+            if not result["all_passed"]:
+                raise RuntimeError(
+                    f"module health smoke failed: {result['failed']} of {result['total']}")
+            return result
+
+        record("status", require_ready)
+        record("key-sequence", key_sequence)
+        record("module-toggle", module_toggle)
+        record("config-gate-cfg", config_roundtrip)
+        record("probe-256-roundtrip", probe_roundtrip)
+        record("module-health-smoke", health_smoke)
+        record("final-status", require_ready)
+        report["ok"] = all(step["passed"] for step in report["steps"])
+        return report
+
 
 def _open_transport(args):
     from ptp_transport import open_transport
@@ -498,11 +669,6 @@ FORBIDDEN_COMMANDS = {
     "nand-write", "nand-erase", "write-memory",
 }
 
-READ_ONLY_COMMANDS = {
-    "status", "registers", "read", "modules", "logs", "menu",
-    "config-get", "probe-read",
-}
-
 
 def forbidden_command(name):
     """Return the rejection reason for a write/erase command name, else None."""
@@ -512,12 +678,262 @@ def forbidden_command(name):
     return None
 
 
+READ_ONLY_COMMANDS = {
+    "diagnose", "status", "registers", "read", "modules", "logs", "menu",
+    "config-get", "probe-read", "watch", "tail-log",
+}
+
+
+def _connection_hint(error):
+    text = str(error).lower()
+    if "comtypes" in text:
+        return "Install Windows host dependencies with: python -m pip install -r requirements-host.txt"
+    if "no nikon" in text or "nikon usb" in text or "nikon wpd" in text:
+        return "Reconnect the Nikon camera, verify USB/PTP mode, or pass --serial/--device-index."
+    if "cfg_win" in text or "configret" in text or "windows portable device" in text:
+        return ("Check that the camera is powered on and connected by USB, close other camera apps, "
+                "and confirm it appears under Windows Device Manager > Portable Devices.")
+    if "permission" in text or "access" in text or "claim" in text:
+        return "Close applications that may own the camera and verify OS permission for the PTP interface."
+    if "debug bridge" in text or "protocol" in text or "advertise" in text:
+        return "Confirm the C2.01 debug_bridge.wlm is loaded and both Fenestra and USB Debug are enabled."
+    return "Run `z63-debug diagnose` and verify the USB connection, selected device and firmware build."
+
+
+def _ansi(text, code):
+    return f"\x1b[{code}m{text}\x1b[0m"
+
+
+def _color_enabled(mode, stream):
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    return bool(getattr(stream, "isatty", lambda: False)())
+
+
+def _diff_paths(before, after, prefix=""):
+    if type(before) is not type(after):
+        return [prefix or "root"]
+    if isinstance(before, dict):
+        paths = []
+        for key in sorted(set(before) | set(after)):
+            path = f"{prefix}.{key}" if prefix else str(key)
+            if key not in before or key not in after:
+                paths.append(path)
+            else:
+                paths.extend(_diff_paths(before[key], after[key], path))
+        return paths
+    if isinstance(before, list):
+        paths = []
+        for index in range(max(len(before), len(after))):
+            path = f"{prefix}[{index}]" if prefix else f"[{index}]"
+            if index >= len(before) or index >= len(after):
+                paths.append(path)
+            else:
+                paths.extend(_diff_paths(before[index], after[index], path))
+        return paths
+    return [] if before == after else [prefix or "root"]
+
+
+def _render_watch_diff(previous, current, color):
+    before = json.dumps(previous, indent=2, ensure_ascii=False).splitlines()
+    after = json.dumps(current, indent=2, ensure_ascii=False).splitlines()
+    diff = list(difflib.unified_diff(
+        before, after, fromfile="previous", tofile="current", lineterm=""))
+    if not diff:
+        return "[watch] no changes"
+    if not color:
+        return "\n".join(diff)
+    rendered = []
+    for line in diff:
+        if line.startswith("+++") or line.startswith("---"):
+            rendered.append(line)
+        elif line.startswith("+"):
+            rendered.append(_ansi(line, 32))
+        elif line.startswith("-"):
+            rendered.append(_ansi(line, 31))
+        elif line.startswith("@@"):
+            rendered.append(_ansi(line, 36))
+        else:
+            rendered.append(line)
+    return "\n".join(rendered)
+
+
+def _render_log(record, color):
+    level = int(record["level"])
+    line = (f"[log {record['sequence']}] t={record['time_ms']}ms "
+            f"level={level} text={json.dumps(record['text'], ensure_ascii=False)}")
+    if not color:
+        return line
+    code = 31 if level >= 3 else 33 if level == 2 else 36
+    return _ansi(line, code)
+
+
+def _run_monitor(args, *, output=None, sleep_fn=None, transport_factory=None):
+    """Shared reconnect/streaming loop for watch and tail-log."""
+    output = output or sys.stdout
+    sleep_fn = sleep_fn or time.sleep
+    transport_factory = transport_factory or _open_transport
+    color = _color_enabled(args.color, output)
+    jsonl_to_stdout = args.jsonl == "-"
+    jsonl_file = None
+    if jsonl_to_stdout:
+        jsonl_file = output
+    elif args.jsonl:
+        try:
+            jsonl_file = Path(args.jsonl).open("x", encoding="utf-8", newline="\n")
+        except OSError as error:
+            output.write(json.dumps({
+                "command": args.command,
+                "ok": False,
+                "error": {
+                    "type": type(error).__name__,
+                    "message": str(error),
+                    "hint": "Choose a new writable --jsonl path; existing files are preserved.",
+                },
+            }, indent=2, ensure_ascii=False) + "\n")
+            output.flush()
+            return 2
+
+    def stream_event(name, **fields):
+        payload = {
+            "stream": f"z63-debug-{args.command}/v1",
+            "event": name,
+            "flash_write": False,
+            "nvm_write": False,
+            "firmware_write": False,
+            "nor_write": False,
+            "nor_erase": False,
+            "nand_write": False,
+            "nand_erase": False,
+            "arbitrary_memory_write": False,
+            **fields,
+        }
+        if jsonl_file is not None:
+            jsonl_file.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
+            jsonl_file.flush()
+        return payload
+
+    def show(text):
+        if jsonl_to_stdout:
+            return
+        output.write(text + "\n")
+        output.flush()
+
+    connection = None
+    bridge = None
+    connected_before = False
+    previous = None
+    cursor = args.after
+    samples = 0
+
+    def connect_now():
+        context = transport_factory(args)
+        try:
+            transport = context.__enter__()
+            client = Client(transport, timeout=min(30.0, max(3.0, args.timeout)))
+            candidate = DebugBridgeClient(client)
+            hello = candidate.hello()
+        except BaseException:
+            try:
+                context.__exit__(*sys.exc_info())
+            except Exception:
+                pass
+            raise
+        return context, candidate, hello
+
+    def close_connection():
+        nonlocal connection, bridge
+        if connection is not None:
+            old = connection
+            connection = None
+            try:
+                old.__exit__(None, None, None)
+            except Exception:
+                pass
+        bridge = None
+
+    try:
+        while args.cycles == 0 or samples < args.cycles:
+            if bridge is None:
+                try:
+                    connection, bridge, hello = connect_now()
+                except KeyboardInterrupt:
+                    raise
+                except Exception as error:
+                    stream_event("disconnected", reconnect=True, error={
+                        "type": type(error).__name__, "message": str(error),
+                    }, hint=_connection_hint(error))
+                    show(f"[disconnected] {error}; reconnecting")
+                    if args.reconnect_delay:
+                        sleep_fn(args.reconnect_delay)
+                    continue
+                stream_event(
+                    "connected", reconnected=connected_before,
+                    firmware=hello.get("firmware"), payload_limit=hello.get("payload_limit"),
+                    model=hello.get("model"))
+                prefix = "reconnected" if connected_before else "connected"
+                show(f"[{prefix}] {hello.get('model') or 'Z6III'} "
+                     f"{hello.get('firmware') or 'unknown firmware'}")
+                connected_before = True
+            try:
+                if args.command == "watch":
+                    current = bridge.watch_snapshot()
+                    changes = _diff_paths(previous, current) if previous is not None else []
+                    samples += 1
+                    stream_event("sample", sequence=samples, changes=changes, data=current)
+                    if previous is None:
+                        show(f"--- watch sample {samples} ---\n" +
+                             json.dumps(current, indent=2, ensure_ascii=False))
+                    else:
+                        show(_render_watch_diff(previous, current, color))
+                    previous = current
+                else:
+                    page = bridge.logs(after=cursor, all_records=True)
+                    for record in page["records"]:
+                        cursor = max(cursor, record["sequence"])
+                        stream_event("log", **record)
+                        show(_render_log(record, color))
+                    samples += 1
+            except KeyboardInterrupt:
+                raise
+            except Exception as error:
+                close_connection()
+                stream_event("disconnected", reconnect=True, error={
+                    "type": type(error).__name__, "message": str(error),
+                }, hint=_connection_hint(error))
+                show(f"[disconnected] {error}; reconnecting")
+                if args.reconnect_delay:
+                    sleep_fn(args.reconnect_delay)
+                continue
+            if args.cycles and samples >= args.cycles:
+                break
+            if args.interval:
+                sleep_fn(args.interval)
+        stream_event("stopped", reason="cycles_complete", cycles=samples)
+        show(f"[stopped] cycles={samples}")
+        return 0
+    except KeyboardInterrupt:
+        stream_event("stopped", reason="interrupted", cycles=samples)
+        show("[stopped] interrupted")
+        return 130
+    finally:
+        close_connection()
+        if jsonl_file is not None and not jsonl_to_stdout:
+            try:
+                jsonl_file.close()
+            except Exception:
+                pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=sorted(FORBIDDEN_COMMANDS | {
         "status", "registers", "read", "modules", "logs", "menu", "trigger",
         "key", "toggle", "run-test", "config-get", "config-set",
-        "probe-read", "probe-write"}))
+        "probe-read", "probe-write", "pipeline", "diagnose", "watch",
+        "tail-log"}))
     parser.add_argument("--address", type=lambda value: int(value, 0))
     parser.add_argument("--length", type=lambda value: int(value, 0), default=256)
     parser.add_argument("--output", type=Path)
@@ -538,6 +954,18 @@ def main(argv=None):
     parser.add_argument("--hex", dest="hex_text")
     parser.add_argument("--json", action="store_true",
                         help="emit deterministic JSON (the default; explicit for wrappers)")
+    parser.add_argument("--keys", help="comma-separated whitelist keys for pipeline")
+    parser.add_argument("--key-delay", type=float, default=0.2)
+    parser.add_argument("--report", type=Path, help="exclusive new JSON report path for pipeline")
+    parser.add_argument("--interval", type=float, default=1.0,
+                        help="watch/tail-log polling interval in seconds")
+    parser.add_argument("--cycles", type=int, default=0,
+                        help="watch/tail-log poll count; 0 runs until Ctrl+C")
+    parser.add_argument("--reconnect-delay", type=float, default=1.0,
+                        help="delay before reconnecting after an error")
+    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                        help="ANSI change highlighting for watch/tail-log")
+    parser.add_argument("--jsonl", help="exclusive new JSONL stream file, or - for stdout")
     parser.add_argument("--serial")
     parser.add_argument("--device-index", type=int)
     parser.add_argument("--detach-kernel-driver", action="store_true")
@@ -551,6 +979,7 @@ def main(argv=None):
             "reason": refusal,
             "flash_write": False,
             "nvm_write": False,
+            "firmware_write": False,
             "nor_write": False,
             "nor_erase": False,
             "nand_write": False,
@@ -570,9 +999,12 @@ def main(argv=None):
         parser.error("--address/--output are only valid with read")
     if args.command != "modules" and args.page_size != 8:
         parser.error("--page-size is only valid with modules")
-    if args.command != "logs" and (args.after or args.count != 8 or args.all_records):
-        parser.error("--after/--count/--all are only valid with logs")
-    if args.command == "logs" and (args.after < 0 or args.after >= 1 << 64 or not 1 <= args.count <= 8):
+    if args.command not in ("logs", "tail-log") and args.after:
+        parser.error("--after is only valid with logs or tail-log")
+    if args.command != "logs" and (args.count != 8 or args.all_records):
+        parser.error("--count/--all are only valid with logs")
+    if args.command in ("logs", "tail-log") and (
+            args.after < 0 or args.after >= 1 << 64 or not 1 <= args.count <= 8):
         parser.error("invalid log cursor/count")
     if args.command == "modules" and not 1 <= args.page_size <= 8:
         parser.error("--page-size must be 1..8")
@@ -585,6 +1017,9 @@ def main(argv=None):
     if args.command == "toggle":
         if not args.module or args.state is None:
             parser.error("toggle requires --module and --state")
+    elif args.command == "pipeline":
+        if args.state is not None:
+            parser.error("--state is only valid with toggle")
     elif args.module is not None or args.state is not None:
         parser.error("--module/--state are only valid with toggle")
     if args.command == "run-test" and not args.target:
@@ -614,61 +1049,160 @@ def main(argv=None):
         parser.error("--hex is only valid with probe-write")
     else:
         probe_data = b""
+    pipeline_keys = None
+    if args.command == "pipeline":
+        text = args.keys if args.keys is not None else "menu,right,ok,back"
+        pipeline_keys = tuple(part.strip().lower() for part in text.split(",") if part.strip())
+        if not pipeline_keys or any(code not in KEY_CODES for code in pipeline_keys):
+            parser.error("pipeline --keys must be a non-empty comma-separated whitelist sequence")
+        if not 0.0 <= args.key_delay <= 5.0:
+            parser.error("--key-delay must be 0..5 seconds")
+        if args.report is not None and (args.report.exists() or args.report.is_symlink()):
+            parser.error("--report must not already exist")
+    else:
+        if args.keys is not None:
+            parser.error("--keys is only valid with pipeline")
+        if args.key_delay != 0.2:
+            parser.error("--key-delay is only valid with pipeline")
+        if args.report is not None:
+            parser.error("--report is only valid with pipeline")
+    is_monitor = args.command in ("watch", "tail-log")
+    if is_monitor:
+        if not 0.0 <= args.interval <= 3600.0:
+            parser.error("--interval must be 0..3600 seconds")
+        if not 0 <= args.cycles <= 1_000_000_000:
+            parser.error("--cycles must be 0..1000000000")
+        if not 0.0 <= args.reconnect_delay <= 60.0:
+            parser.error("--reconnect-delay must be 0..60 seconds")
+        if args.jsonl and args.jsonl != "-":
+            stream_path = Path(args.jsonl)
+            if stream_path.exists() or stream_path.is_symlink():
+                parser.error("--jsonl must not already exist")
+    else:
+        for value, default, option in (
+                (args.interval, 1.0, "--interval"),
+                (args.cycles, 0, "--cycles"),
+                (args.reconnect_delay, 1.0, "--reconnect-delay"),
+                (args.color, "auto", "--color")):
+            if value != default:
+                parser.error(f"{option} is only valid with watch or tail-log")
+        if args.jsonl is not None:
+            parser.error("--jsonl is only valid with watch or tail-log")
     if not 0 < args.timeout <= 300:
         parser.error("--timeout must be 0..300 seconds")
 
-    with _open_transport(args) as transport:
-        client = Client(transport, timeout=min(30.0, max(3.0, args.timeout)))
-        bridge = DebugBridgeClient(client)
-        hello = bridge.hello()
-        if args.command == "status":
-            result = bridge.status()
-        elif args.command == "registers":
-            result = bridge.registers()
-        elif args.command == "read":
-            data = bridge.read_memory(args.address, args.length)
-            result = {
-                "address": f"0x{args.address:016x}",
-                "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "atomic_snapshot": False,
-            }
-            if args.output is not None:
-                with args.output.open("xb") as stream:
-                    stream.write(data)
-                result["output"] = str(args.output.resolve())
+    if args.command == "diagnose":
+        from ptp_wpd import diagnose_wpd
+        try:
+            result = diagnose_wpd(serial=args.serial, device_index=args.device_index)
+        except Exception as error:
+            result = {"ready": False, "error": str(error), "hints": [_connection_hint(error)]}
+        summary = {
+            "command": "diagnose",
+            "ok": bool(result.get("ready")),
+            "read_only": True,
+            "command_is_read_only": True,
+            "flash_write": False,
+            "nvm_write": False,
+            "firmware_write": False,
+            "nor_write": False,
+            "nor_erase": False,
+            "nand_write": False,
+            "nand_erase": False,
+            "arbitrary_memory_write": False,
+            "result": result,
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0 if summary["ok"] else 2
+
+    if is_monitor:
+        return _run_monitor(args)
+
+    exit_code = 0
+    try:
+        with _open_transport(args) as transport:
+            client = Client(transport, timeout=min(30.0, max(3.0, args.timeout)))
+            bridge = DebugBridgeClient(client)
+            hello = bridge.hello()
+            if args.command == "status":
+                result = bridge.status()
+            elif args.command == "registers":
+                result = bridge.registers()
+            elif args.command == "read":
+                data = bridge.read_memory(args.address, args.length)
+                result = {
+                    "address": f"0x{args.address:016x}",
+                    "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "atomic_snapshot": False,
+                }
+                if args.output is not None:
+                    with args.output.open("xb") as stream:
+                        stream.write(data)
+                    result["output"] = str(args.output.resolve())
+                else:
+                    result["hex"] = data.hex()
+            elif args.command == "modules":
+                result = bridge.modules(args.page_size)
+            elif args.command == "logs":
+                result = bridge.logs(args.after, args.count, args.all_records)
+            elif args.command == "menu":
+                result = bridge.menu()
+            elif args.command == "trigger":
+                result = bridge.trigger(args.action, not args.no_wait, args.timeout)
+            elif args.command == "key":
+                result = bridge.key(args.code)
+            elif args.command == "toggle":
+                result = bridge.toggle(args.module, args.state)
+            elif args.command == "run-test":
+                result = bridge.run_test(args.target)
+            elif args.command == "config-get":
+                result = bridge.config_get(args.key)
+            elif args.command == "config-set":
+                result = bridge.config_set(args.key, args.value)
+            elif args.command == "probe-read":
+                data = bridge.probe_read(args.offset, args.length)
+                result = {
+                    "offset": args.offset,
+                    "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "hex": data.hex(),
+                }
+            elif args.command == "probe-write":
+                result = bridge.probe_write(args.offset, probe_data)
             else:
-                result["hex"] = data.hex()
-        elif args.command == "modules":
-            result = bridge.modules(args.page_size)
-        elif args.command == "logs":
-            result = bridge.logs(args.after, args.count, args.all_records)
-        elif args.command == "menu":
-            result = bridge.menu()
-        elif args.command == "trigger":
-            result = bridge.trigger(args.action, not args.no_wait, args.timeout)
-        elif args.command == "key":
-            result = bridge.key(args.code)
-        elif args.command == "toggle":
-            result = bridge.toggle(args.module, args.state)
-        elif args.command == "run-test":
-            result = bridge.run_test(args.target)
-        elif args.command == "config-get":
-            result = bridge.config_get(args.key)
-        elif args.command == "config-set":
-            result = bridge.config_set(args.key, args.value)
-        elif args.command == "probe-read":
-            data = bridge.probe_read(args.offset, args.length)
-            result = {
-                "offset": args.offset,
-                "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "hex": data.hex(),
+                result = bridge.pipeline(
+                    pipeline_keys, args.module or "cfgmenu", args.key_delay)
+            summary = {
+                "command": args.command,
+                "ok": bool(result.get("ok", True)) if args.command == "pipeline" else True,
+                "read_only": False,
+                "command_is_read_only": args.command in READ_ONLY_COMMANDS,
+                "flash_write": False,
+                "nvm_write": False,
+                "firmware_write": False,
+                "nor_write": False,
+                "nor_erase": False,
+                "nand_write": False,
+                "nand_erase": False,
+                "arbitrary_memory_write": False,
+                "firmware": hello.get("firmware"),
+                "payload_limit": hello.get("payload_limit"),
+                "result": result,
             }
-        else:
-            result = bridge.probe_write(args.offset, probe_data)
+            if hello.get("model"):
+                summary["model"] = hello["model"]
+            if args.command == "pipeline" and not summary["ok"]:
+                exit_code = 2
+            if args.report is not None:
+                with args.report.open("xb") as stream:
+                    stream.write((json.dumps(summary, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return exit_code
+    except Exception as error:
         summary = {
             "command": args.command,
+            "ok": False,
             "read_only": False,
             "command_is_read_only": args.command in READ_ONLY_COMMANDS,
             "flash_write": False,
@@ -679,14 +1213,14 @@ def main(argv=None):
             "nand_write": False,
             "nand_erase": False,
             "arbitrary_memory_write": False,
-            "firmware": hello.get("firmware"),
-            "payload_limit": hello.get("payload_limit"),
-            "result": result,
+            "error": {
+                "type": type(error).__name__,
+                "message": str(error),
+                "hint": _connection_hint(error),
+            },
         }
-        if hello.get("model"):
-            summary["model"] = hello["model"]
         print(json.dumps(summary, indent=2, ensure_ascii=False))
-    return 0
+        return 2
 
 
 if __name__ == "__main__":

@@ -23,9 +23,15 @@ C2.01 阶段 6、原生菜单、MiSans 与受控 debug bridge 的最新约束。
 | `tools/hif_reader.py` | 解析 HIF v1.0.2 writer subset，输出有效字形覆盖 JSON |
 | `tools/stock_zh_glyph_guard.py` | 对照 stock/MiSans 覆盖清单检查标签并可选生成回退头 |
 | `tools/fenestra_new_wlm.py` | 零外部依赖生成标准 WLM 脚手架、manifest、前像占位和宿主测试 |
+| `host/ptp_wpd.py` | Windows WPD 传输；comtypes 不可用时自动回退纯 ctypes vtable 驱动 |
+| `host/z63_debug_cli.py` | 受控诊断、pipeline、watch、tail-log 与 JSONL 流式监控 |
 | `tools/fenestra_ui_lint.py` | 检查 UI 文本、宽度预算、编码和字形覆盖 |
 | `tools/w2_memory_map_audit.py` | 静态检查内存区间边界、对齐和重叠 |
 | `tools/zh_font_bench.py`, `tools/zh_layout_stress.py` | 字库查询和版式压力测试 |
+| `tools/debug_trace_analyzer.py` | 离线 AArch64 调试追踪快照分析 |
+| `tools/wlm_binding_audit.py` | `.wlm` 绑定、SDK 注册与能力一致性审计 |
+| `tools/media_meta_validator.py` | 合成 HEIF/XMP 媒体夹具结构校验 |
+| `tools/nef_xmp_sidecar_tool.py` | 照片裁切/反挤压 XMP 边车校验 |
 
 这些工具只读本地合成输入，不连接相机，不加载原厂原像，也不写卡。
 
@@ -34,6 +40,7 @@ C2.01 阶段 6、原生菜单、MiSans 与受控 debug bridge 的最新约束。
 ```powershell
 python -B -m unittest tests.test_hif_reader tests.test_stock_zh_glyph_guard `
   tests.test_w5_zh tests.test_fenestra_ui_lint tests.test_w2_memory_map_audit -v
+python -B -m unittest tests.test_ptp_client tests.test_z63_debug_stream -v
 python -B -m unittest tests.test_z63_item51 tests.test_z63_debug_bridge `
   tests.test_z63_fenestra_gate -v
 ```
@@ -86,6 +93,10 @@ python -B tools\stock_zh_glyph_guard.py `
 .\scripts\z63_debug_cli.ps1 status --json
 .\scripts\z63_debug_cli.ps1 config-get --key 0 --json
 .\scripts\z63_debug_cli.ps1 flash-write --json
+.\scripts\z63_debug_cli.ps1 diagnose --json
+.\scripts\z63_debug_cli.ps1 pipeline --keys menu,right,ok,back --module cfgmenu --json
+.\scripts\z63_debug_cli.ps1 watch --cycles 5 --jsonl -
+.\scripts\z63_debug_cli.ps1 tail-log --after 0 --cycles 1 --jsonl -
 ```
 
 Linux/macOS shell 入口为 `scripts/z63_debug_cli.sh`。包装脚本只定位仓库根

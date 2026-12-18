@@ -15,6 +15,7 @@ description: Operate the Z6III C2.01 controlled debug bridge CLI with JSON outpu
 2. 使用脱敏包装脚本，始终带 `--json` 便于审计：
 
    ```powershell
+   .\scripts\z63_debug_cli.ps1 diagnose --json
    .\scripts\z63_debug_cli.ps1 status --json
    .\scripts\z63_debug_cli.ps1 modules --json
    .\scripts\z63_debug_cli.ps1 logs --all --json
@@ -22,12 +23,17 @@ description: Operate the Z6III C2.01 controlled debug bridge CLI with JSON outpu
    .\scripts\z63_debug_cli.ps1 key --code ok --json
    .\scripts\z63_debug_cli.ps1 config-get --key 0 --json
    .\scripts\z63_debug_cli.ps1 probe-write --offset 0 --hex aabbccdd --json
+   .\scripts\z63_debug_cli.ps1 pipeline --keys menu,right,ok,back --module cfgmenu --json
+   .\scripts\z63_debug_cli.ps1 watch --cycles 5 --jsonl -
+   .\scripts\z63_debug_cli.ps1 tail-log --after 0 --cycles 1 --jsonl -
    ```
 
 3. 只在允许范围操作：DDR 只读、256 B debug scratch、白名单按键/健康测试、
    已加载 WLM 的运行时暂停/恢复、`GATE.CFG` 卡文件读写回读。
 4. 保持同一错误重试的 `request_id` 幂等；同号不同内容应得到 `integrity`，
    不要绕过协议直接重放副作用。
+5. Windows WPD 默认优先 comtypes，不可用或 COM 模式冲突时自动回退纯
+   ctypes vtable 驱动；可用 `FENESTRA_WPD_BACKEND=ctypes|comtypes` 固定路径。
 
 ## 绝对红线
 
