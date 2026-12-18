@@ -17,12 +17,8 @@ def open_native_transport(profile='auto',*,serial=None,device_index=None,
     raise RuntimeError('Fenestra PTP hosts supported: Windows WPD, Linux or macOS PyUSB/libusb')
 
 
-def open_transport(*,serial=None,device_index=None,timeout_ms=None,detach_kernel_driver=None):
+def transport_options(*,serial=None,device_index=None,timeout_ms=None,detach_kernel_driver=None):
     profile=check_profile(os.environ.get('FENESTRA_PTP_PROFILE','auto'))
-    config=os.environ.get('FENESTRA_PTP_PROCESS_CONFIG')
-    if config:
-        from ptp_process import ProcessPtp
-        return ProcessPtp.from_config(config,profile)
     if serial is None:
         serial=os.environ.get('FENESTRA_PTP_SERIAL') or None
     if device_index is None and os.environ.get('FENESTRA_PTP_DEVICE_INDEX'):
@@ -31,5 +27,16 @@ def open_transport(*,serial=None,device_index=None,timeout_ms=None,detach_kernel
         timeout_ms=int(os.environ.get('FENESTRA_PTP_TIMEOUT_MS','5000'))
     if detach_kernel_driver is None:
         detach_kernel_driver=os.environ.get('FENESTRA_PTP_DETACH_KERNEL')=='1'
-    return open_native_transport(profile,serial=serial,device_index=device_index,
-                                 timeout_ms=timeout_ms,detach_kernel_driver=detach_kernel_driver)
+    return dict(profile=profile,serial=serial,device_index=device_index,
+                timeout_ms=timeout_ms,detach_kernel_driver=detach_kernel_driver)
+
+
+def open_transport(*,serial=None,device_index=None,timeout_ms=None,detach_kernel_driver=None):
+    config=os.environ.get('FENESTRA_PTP_PROCESS_CONFIG')
+    if config:
+        profile=check_profile(os.environ.get('FENESTRA_PTP_PROFILE','auto'))
+        from ptp_process import ProcessPtp
+        return ProcessPtp.from_config(config,profile)
+    options=transport_options(serial=serial,device_index=device_index,
+                              timeout_ms=timeout_ms,detach_kernel_driver=detach_kernel_driver)
+    return open_native_transport(**options)

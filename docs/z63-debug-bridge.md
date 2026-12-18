@@ -58,11 +58,16 @@ data 最多 768 B。
 
 统一使用脱敏包装脚本；显式执行才打开 USB，`import` 不会连接相机。
 
-Windows 不强制依赖 `comtypes`：`host/ptp_wpd.py` 优先尝试 comtypes，不可用或
-当前线程 COM 模式不兼容时自动回退到纯 `ctypes` 的 WPD COM vtable 驱动
-（`PortableDeviceApi.dll` / `PortableDeviceTypes.dll` + `CfgMgr32` 枚举）。
-可用 `FENESTRA_WPD_BACKEND=ctypes` 或 `comtypes` 强制路径。`diagnose` 只枚举
-WPD 接口并报告后端/选择/提示，不打开相机。
+Windows 下无论走 WPD 还是 WinUSB 驱动均可零外部依赖直连（严格只读、禁写
+Flash）；`c98c21e` 下 USB 调试需先在相机菜单显式启用。
+
+`host/ptp_wpd.py` 优先尝试 `comtypes`，不可用或当前线程 COM 模式不兼容时
+自动回退到纯 `ctypes` 的 WPD COM vtable 驱动（`PortableDeviceApi.dll` /
+`PortableDeviceTypes.dll` + `CfgMgr32` 枚举）。若没有 Nikon WPD 接口，
+`host/ptp_winusb.py` 以纯 `ctypes` WinUSB 驱动直连并自动回退；存在 Nikon WPD
+但无法唯一选择时不会误切到 WinUSB。可用 `FENESTRA_WPD_BACKEND=ctypes` 或
+`comtypes` 固定 WPD 路径。`diagnose` 同时探测两条路径，报告
+`selected_backend`（`wpd`/`winusb`/null）、`winusb` 详情和提示，不打开相机。
 
 ```powershell
 .\scripts\z63_debug_cli.ps1 diagnose --json

@@ -24,6 +24,7 @@ C2.01 阶段 6、原生菜单、MiSans 与受控 debug bridge 的最新约束。
 | `tools/stock_zh_glyph_guard.py` | 对照 stock/MiSans 覆盖清单检查标签并可选生成回退头 |
 | `tools/fenestra_new_wlm.py` | 零外部依赖生成标准 WLM 脚手架、manifest、前像占位和宿主测试 |
 | `host/ptp_wpd.py` | Windows WPD 传输；comtypes 不可用时自动回退纯 ctypes vtable 驱动 |
+| `host/ptp_winusb.py` | Windows WinUSB 纯 ctypes 传输与双路 diagnose 回退 |
 | `host/z63_debug_cli.py` | 受控诊断、pipeline、watch、tail-log 与 JSONL 流式监控 |
 | `tools/fenestra_ui_lint.py` | 检查 UI 文本、宽度预算、编码和字形覆盖 |
 | `tools/w2_memory_map_audit.py` | 静态检查内存区间边界、对齐和重叠 |

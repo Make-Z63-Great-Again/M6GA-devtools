@@ -8,34 +8,9 @@ import secrets
 import struct
 import time
 from ptp_client import PtpError
-from ptp_contract import check_profile,identify,validate_transfer
+from ptp_contract import check_profile,device_info,identify,validate_transfer
 
 HEADER=struct.Struct('<IHHI')
-
-
-def device_info(raw):
-    """Bounded PTP DeviceInfo dataset parser, including UTF-16 code units."""
-    offset=0
-    def take(n):
-        nonlocal offset
-        if n<0 or n>len(raw)-offset:raise ValueError('truncated DeviceInfo')
-        value=raw[offset:offset+n];offset+=n;return value
-    def string():
-        n=take(1)[0]
-        if not n:return ''
-        value=take(n*2)
-        if value[-2:]!=b'\0\0':raise ValueError('DeviceInfo string terminator')
-        return value[:-2].decode('utf-16-le',errors='strict')
-    take(8) # StandardVersion, VendorExtensionID, VendorExtensionVersion
-    string();take(2) # VendorExtensionDesc, FunctionalMode
-    arrays=[]
-    for _ in range(5):
-        n=struct.unpack('<I',take(4))[0]
-        if n>4096:raise ValueError('oversized DeviceInfo array')
-        arrays.append(struct.unpack('<'+'H'*n,take(n*2)))
-    manufacturer,model,version,serial=(string() for _ in range(4))
-    if offset!=len(raw):raise ValueError('DeviceInfo trailing bytes')
-    return dict(manufacturer=manufacturer,model=model,version=version,serial=serial,operations=arrays[0])
 
 
 class UsbPtp:

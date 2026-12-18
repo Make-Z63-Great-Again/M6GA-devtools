@@ -711,6 +711,35 @@ class DebugBridgeClient:
 
 
 def _open_transport(args):
+    if sys.platform == "win32" and not os.environ.get("FENESTRA_PTP_PROCESS_CONFIG"):
+        from ptp_transport import transport_options
+        options = transport_options(
+            serial=args.serial,
+            device_index=args.device_index,
+            detach_kernel_driver=args.detach_kernel_driver,
+        )
+        from ptp_wpd import WpdPtp, diagnose_wpd
+        try:
+            wpd = diagnose_wpd(
+                serial=options["serial"], device_index=options["device_index"])
+        except Exception:
+            wpd = {"ready": False, "nikon_interfaces": 0, "selection_error": None, "hints": []}
+        if wpd.get("nikon_interfaces", 0):
+            if not wpd.get("ready"):
+                detail = wpd.get("selection_error") or "; ".join(wpd.get("hints", []))
+                raise RuntimeError("Nikon WPD/PTP device unavailable: " + (detail or "selection failed"))
+            return WpdPtp(
+                profile=options["profile"],
+                serial=options["serial"],
+                device_index=options["device_index"],
+            )
+        from ptp_winusb import WinUsbPtp
+        return WinUsbPtp(
+            timeout_ms=options["timeout_ms"],
+            profile=options["profile"],
+            serial=options["serial"],
+            device_index=options["device_index"],
+        )
     from ptp_transport import open_transport
     return open_transport(
         serial=args.serial,
@@ -1493,11 +1522,31 @@ def main(argv=None):
         parser.error("--timeout must be 0..300 seconds")
 
     if args.command == "diagnose":
+        from ptp_transport import transport_options
+        options = transport_options(
+            serial=args.serial,
+            device_index=args.device_index,
+            detach_kernel_driver=args.detach_kernel_driver,
+        )
         from ptp_wpd import diagnose_wpd
+        from ptp_winusb import diagnose_winusb
         try:
-            result = diagnose_wpd(serial=args.serial, device_index=args.device_index)
+            wpd = diagnose_wpd(
+                serial=options["serial"], device_index=options["device_index"])
         except Exception as error:
-            result = {"ready": False, "error": str(error), "hints": [_connection_hint(error)]}
+            wpd = {"ready": False, "error": str(error), "hints": [_connection_hint(error)]}
+        try:
+            winusb = diagnose_winusb(
+                serial=options["serial"], device_index=options["device_index"])
+        except Exception as error:
+            winusb = {"ready": False, "error": str(error), "hints": [_connection_hint(error)]}
+        selected = "wpd" if wpd.get("ready") else ("winusb" if winusb.get("ready") else None)
+        result = dict(wpd)
+        result["winusb"] = winusb
+        result["selected_backend"] = selected
+        result["ready"] = bool(selected)
+        if not result.get("hints") and winusb.get("hints"):
+            result["hints"] = list(winusb["hints"])
         summary = {
             "command": "diagnose",
             "ok": bool(result.get("ready")),

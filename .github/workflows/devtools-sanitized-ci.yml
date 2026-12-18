@@ -46,6 +46,7 @@ jobs:
           tests.test_w2_memory_map_audit
           tests.test_wlm_binding_audit
           tests.test_ptp_client
+          tests.test_ptp_winusb
           tests.test_z63_debug_stream
           -v
       - name: Export and verify clean bundle

@@ -9,6 +9,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 import zlib
@@ -462,17 +463,40 @@ class DebugStreamTests(unittest.TestCase):
                              json.loads(report_path.read_text(encoding="utf-8")))
         ready = {"ready": True, "hints": [], "total_interfaces": 1,
                  "nikon_interfaces": 1, "interfaces": []}
+        winusb_unready = {
+            "platform": "win32", "bus": "WinUSB", "ready": False,
+            "nikon_interfaces": 0, "interfaces": [],
+            "hints": ["No Windows USB device interfaces were found"],
+        }
         output = io.StringIO()
-        with mock.patch("ptp_wpd.diagnose_wpd", return_value=ready):
+        with mock.patch("ptp_wpd.diagnose_wpd", return_value=ready), \
+                mock.patch("ptp_winusb.diagnose_winusb", return_value=winusb_unready):
             with contextlib.redirect_stdout(output):
                 self.assertEqual(cli.main(["diagnose", "--json"]), 0)
-        self.assertTrue(json.loads(output.getvalue())["ok"])
+        document = json.loads(output.getvalue())
+        self.assertTrue(document["ok"])
+        self.assertEqual(document["result"]["selected_backend"], "wpd")
+        self.assertEqual(document["result"]["winusb"], winusb_unready)
         not_ready = dict(ready, ready=False, hints=["Connect a Nikon camera"])
+        winusb_ready = dict(winusb_unready, ready=True, nikon_interfaces=1,
+                            interfaces=[{"path": "USB#VID_04B0&PID_0454", "nikon": True}])
         output = io.StringIO()
-        with mock.patch("ptp_wpd.diagnose_wpd", return_value=not_ready):
+        with mock.patch("ptp_wpd.diagnose_wpd", return_value=not_ready), \
+                mock.patch("ptp_winusb.diagnose_winusb", return_value=winusb_ready):
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(cli.main(["diagnose", "--json"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["result"]["selected_backend"],
+                         "winusb")
+        output = io.StringIO()
+        winusb_unready = dict(winusb_unready, hints=["Connect a WinUSB camera"])
+        with mock.patch("ptp_wpd.diagnose_wpd", return_value=not_ready), \
+                mock.patch("ptp_winusb.diagnose_winusb", return_value=winusb_unready):
             with contextlib.redirect_stdout(output):
                 self.assertEqual(cli.main(["diagnose", "--json"]), 2)
-        self.assertFalse(json.loads(output.getvalue())["ok"])
+        document = json.loads(output.getvalue())
+        self.assertFalse(document["ok"])
+        self.assertIsNone(document["result"]["selected_backend"])
+        self.assertEqual(document["result"]["hints"], ["Connect a Nikon camera"])
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.assertEqual(cli.main(["flash-write", "--json"]), 2)
@@ -481,6 +505,43 @@ class DebugStreamTests(unittest.TestCase):
         self.assertFalse(refusal["flash_write"])
         self.assertFalse(refusal["nor_write"])
         self.assertFalse(refusal["nand_erase"])
+
+    def test_windows_wpd_falls_back_to_winusb_only_without_nikon_wpd(self):
+        args = types.SimpleNamespace(
+            serial=None, device_index=None, detach_kernel_driver=False)
+        options = {
+            "profile": "auto", "serial": None, "device_index": None,
+            "timeout_ms": 5000, "detach_kernel_driver": False,
+        }
+        no_nikon = {"ready": False, "nikon_interfaces": 0, "hints": ["no Nikon WPD"]}
+        with mock.patch.object(cli.sys, "platform", "win32"), \
+                mock.patch("ptp_transport.transport_options", return_value=options), \
+                mock.patch("ptp_wpd.diagnose_wpd", return_value=no_nikon), \
+                mock.patch("ptp_wpd.WpdPtp") as wpd_cls, \
+                mock.patch("ptp_winusb.WinUsbPtp") as winusb_cls:
+            selected = cli._open_transport(args)
+        self.assertIs(selected, winusb_cls.return_value)
+        wpd_cls.assert_not_called()
+        wpd_ready = dict(no_nikon, ready=True, nikon_interfaces=1, hints=[])
+        with mock.patch.object(cli.sys, "platform", "win32"), \
+                mock.patch("ptp_transport.transport_options", return_value=options), \
+                mock.patch("ptp_wpd.diagnose_wpd", return_value=wpd_ready), \
+                mock.patch("ptp_wpd.WpdPtp") as wpd_cls, \
+                mock.patch("ptp_winusb.WinUsbPtp") as winusb_cls:
+            selected = cli._open_transport(args)
+        self.assertIs(selected, wpd_cls.return_value)
+        winusb_cls.assert_not_called()
+        ambiguous = dict(wpd_ready, ready=False,
+                         selection_error="expected one Nikon WPD device")
+        with mock.patch.object(cli.sys, "platform", "win32"), \
+                mock.patch("ptp_transport.transport_options", return_value=options), \
+                mock.patch("ptp_wpd.diagnose_wpd", return_value=ambiguous), \
+                mock.patch("ptp_wpd.WpdPtp") as wpd_cls, \
+                mock.patch("ptp_winusb.WinUsbPtp") as winusb_cls:
+            with self.assertRaises(RuntimeError):
+                cli._open_transport(args)
+        wpd_cls.assert_not_called()
+        winusb_cls.assert_not_called()
 
     def test_dashboard_once_snapshot_grid_logs_and_redaction(self):
         server = dashboard_server()

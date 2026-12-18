@@ -34,7 +34,9 @@ description: Operate the Z6III C2.01 controlled debug bridge CLI with JSON outpu
 4. 保持同一错误重试的 `request_id` 幂等；同号不同内容应得到 `integrity`，
    不要绕过协议直接重放副作用。
 5. Windows WPD 默认优先 comtypes，不可用或 COM 模式冲突时自动回退纯
-   ctypes vtable 驱动；可用 `FENESTRA_WPD_BACKEND=ctypes|comtypes` 固定路径。
+   ctypes vtable 驱动，无 Nikon WPD 接口时自动回退纯 ctypes WinUSB；
+   WPD 与 WinUSB 均可零外部依赖直连（严格只读、禁写 Flash）。
+   `c98c21e` 下 USB 调试需先在相机菜单显式启用。
 
 ## 绝对红线
 

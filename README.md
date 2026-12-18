@@ -13,7 +13,8 @@ public `Z63-Ultra/fenestra-devtools` layout.
   `dashboard`.
 - `host/`: read-only PTP client, controlled debug CLI and C2.01 preimage
   profiles.
-- `host/ptp_wpd.py`: comtypes WPD client with pure-ctypes COM vtable fallback.
+- `host/ptp_wpd.py`, `host/ptp_winusb.py`: Windows WPD (comtypes or pure
+  ctypes COM vtable) and pure-ctypes WinUSB transports with automatic fallback.
 - `scripts/`: sanitized PowerShell and shell wrappers for the debug CLI.
 - `skills/`: four reusable Agent `SKILL.md` workflows.
 - `tools/`: offline HIF/UI/memory-map/preimage checks.
@@ -39,15 +40,19 @@ python -B -m unittest discover -s tests -p "test_*.py" -v
 .\scripts\z63_debug_cli.ps1 dashboard --once --color never
 ```
 
-## Windows WPD transport
+## Windows WPD and WinUSB transport
 
-Windows does not require third-party packages for WPD access. `host/ptp_wpd.py`
-uses `comtypes` when available and automatically falls back to a pure
-standard-library `ctypes` COM vtable driver over the Windows Portable Device
-interfaces and `CfgMgr32` enumeration. Force either backend with
+Windows 下无论走 WPD 还是 WinUSB 驱动均可零外部依赖直连（严格只读、禁写
+Flash）；`c98c21e` 下 USB 调试需先在相机菜单显式启用。
+
+`host/ptp_wpd.py` uses `comtypes` when available and falls back to a pure
+standard-library `ctypes` COM vtable driver over Windows Portable Device
+interfaces and `CfgMgr32` enumeration. When no Nikon WPD interface exists,
+`host/ptp_winusb.py` provides a pure-ctypes WinUSB transport and automatic
+WPD-to-WinUSB fallback. `diagnose` probes both paths without opening the
+camera and reports `selected_backend` (`wpd`, `winusb` or null),
+`winusb` details and JSON hints. Force the WPD implementation with
 `FENESTRA_WPD_BACKEND=ctypes` or `FENESTRA_WPD_BACKEND=comtypes`.
-`diagnose` only enumerates interfaces, selects an unambiguous Nikon path and
-emits JSON hints without opening the camera.
 
 ## Safety boundary
 
