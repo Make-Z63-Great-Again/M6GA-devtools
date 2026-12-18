@@ -1,0 +1,14 @@
+{
+  "schema": "fenestra-ui-lint/v1",
+  "fields": {
+    "label": {"max_chars": 6, "max_units": 10, "required": true},
+    "help": {"max_chars": 12, "max_units": 24}
+  },
+  "width": {"wide": 2, "narrow": 1, "ambiguous": 1},
+  "menus": [
+    {"id": "demo.preview", "scope": "demo/photo", "priority": 20,
+      "zh-Hans": {"label": "预览", "help": "示例 RAW"}},
+    {"id": "demo.reset", "scope": "demo/settings", "priority": 20,
+      "zh-Hans": {"label": "重置"}}
+  ]
+}

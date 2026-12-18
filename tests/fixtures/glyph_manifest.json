@@ -1,0 +1,8 @@
+{
+  "schema": "fenestra-hif-coverage/v1",
+  "source": "Synthetic coverage fixture; no HIF data",
+  "glyphs": [
+    "U+0020", "U+0041", "U+0052", "U+0057", "U+4F8B",
+    "U+793A", "U+7F6E", "U+89C8", "U+91CD", "U+9884"
+  ]
+}
