@@ -125,7 +125,10 @@ def header_source(module: str, category: str, menu_text: str) -> str:
 #define {guard}
 #include <stdint.h>
 
-/* C2.01 extension_gate feature: {category}; native location: {location}. */
+/* C2.01 extension_gate feature: {category}; native location: {location}.
+ * Portable scaffold. Collaborator non-portable builds may add core.hooks
+ * and FX_SDK_NATIVE (0x80000); Flash, flashing and internal NVM writes
+ * stay prohibited. */
 #define FENESTRA_WLM_ID "{module}"
 #define FENESTRA_WLM_FEATURE_ID "{category}"
 #define FENESTRA_WLM_NATIVE_LOCATION "{location}"

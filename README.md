@@ -9,8 +9,8 @@ public `Z63-Ultra/fenestra-devtools` layout.
   devtools guides, including stage-6 `[0x41800000, 0x451f8fff]`, `flags=0x3`,
   native-menu bit 9 and MiSans coverage rules.
 - `docs/z63-debug-bridge.md`: controlled debug bridge manual and `--json`
-  examples, including `diagnose`, `pipeline`, `watch`, `tail-log` and
-  `dashboard`.
+  examples, including `diagnose`, `doctor`, `smoke`, `pipeline`, `watch`,
+  `tail-log`, `dashboard` and FDBG v1 read-only auto-negotiation fallback.
 - `host/`: read-only PTP client, controlled debug CLI and C2.01 preimage
   profiles.
 - `host/ptp_wpd.py`, `host/ptp_winusb.py`: Windows WPD (comtypes or pure
@@ -19,6 +19,9 @@ public `Z63-Ultra/fenestra-devtools` layout.
 - `skills/`: four reusable Agent `SKILL.md` workflows.
 - `tools/`: offline HIF/UI/memory-map/preimage checks.
 - `tools/fenestra_new_wlm.py`: zero-dependency WLM scaffold generator.
+- `tools/fenestra_deploy.py`: safe card deployment with automatic backup,
+  protected file preservation and SHA-256 verification.
+- `tools/fenestra_smoke.py`: read-only one-shot smoke collector emitting JSON.
 - `tools/export_devtools_bundle.py`: re-export this sanitized bundle into a new
   temporary directory and verify it again.
 - `.github/workflows/devtools-sanitized-ci.yml`: sanitized CI template for
@@ -32,11 +35,23 @@ python -B tools/check_public_sanitization.py
 python -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
+## 协作者能力边界
+
+面向协作者开放 `core.hooks` 与 `FX_SDK_NATIVE`（`0x80000`）插件能力位。
+协作者可在非 `--portable` 的 C2.01 扩展或 Port 开发中声明并实现 hook 与
+native resident entry，但仍须满足前像门禁、owner/generation 租约、回滚和
+生命周期规则。
+
+该授权不包含 Flash/NOR/NAND 写入或擦除、内部 NVM 写入、固件刷机或任意
+地址写内存。`debug_bridge` 仍不提供通用 native-call、shell 或固件加载命令。
+
 ## Controlled CLI
 
 ```powershell
 .\scripts\z63_debug_cli.ps1 status --json
 .\scripts\z63_debug_cli.ps1 diagnose --json
+.\scripts\z63_debug_cli.ps1 doctor --json
+.\scripts\z63_debug_cli.ps1 smoke --json
 .\scripts\z63_debug_cli.ps1 dashboard --once --color never
 ```
 
@@ -60,8 +75,12 @@ camera and reports `selected_backend` (`wpd`, `winusb` or null),
   `WRITE_MEMORY`, `FLASH_WRITE/ERASE`, `NOR_WRITE/ERASE` and
   `NAND_WRITE/ERASE`; CLI commands with those names return exit code 2 before
   opening USB/PTP.
-- No arbitrary memory write, internal NVM write, firmware loading, shell or
-  native-call operation is exposed.
+- The debug bridge exposes no arbitrary memory write, internal NVM write,
+  firmware loading, shell or generic native-call command; plugin and Port
+  capability policy is defined separately above.
+- Automated checks never touch a card. `tools/fenestra_deploy.py` only copies
+  files under a user-chosen card's `FENESTRA/` directory after optional
+  `--dry-run` review; it never writes Flash, NOR, NAND or internal NVM.
 - Diagnostics and streaming (`status`, `registers`, `read`, `modules`, `logs`,
   `menu`, `diagnose`, `watch`, `tail-log`, `dashboard`) are read-only. RAM reads
   are bounded to the C2.01 DDR window and probe each touched 4 KiB page.

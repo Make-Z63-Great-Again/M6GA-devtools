@@ -51,6 +51,12 @@ data 最多 768 B。
 拒绝 opcode：`WRITE_MEMORY(9)`、`FLASH_WRITE/ERASE(17/18)`、
 `NOR_WRITE/ERASE(19/20)`、`NAND_WRITE/ERASE(21/22)`。
 
+客户端默认请求受控协议 `v2`；若远端返回 `FDBR v1` 的完整性拒绝且当前请求为只读
+基础操作（`STATUS`、`REGISTERS`、`READ_MEMORY`、`MODULES`、`LOGS`、`MENU`、
+`TRIGGER`），会自动协商回退为只读 `v1` 模式并保留 `protocol=1`、`read_only=true`。
+处于 `v1` 模式时，写/控制类命令（如 `key`、`config-set`、`probe-write`）在主机侧
+直接拒绝并返回 `unsupported`，不会发送到相机。
+
 `STATUS` 中 `read_only=0` 只表示存在受控写/注入 opcode；Flash/NOR/NAND/NVM/
 固件/任意内存写标志始终为 false。日志是 16 条内存 ring，不是完整固件日志。
 
@@ -71,6 +77,8 @@ Flash）；`c98c21e` 下 USB 调试需先在相机菜单显式启用。
 
 ```powershell
 .\scripts\z63_debug_cli.ps1 diagnose --json
+.\scripts\z63_debug_cli.ps1 doctor --json
+.\scripts\z63_debug_cli.ps1 smoke --report build\smoke.json --json
 .\scripts\z63_debug_cli.ps1 status --json
 .\scripts\z63_debug_cli.ps1 registers --json
 .\scripts\z63_debug_cli.ps1 modules --json
@@ -93,6 +101,8 @@ Flash）；`c98c21e` 下 USB 调试需先在相机菜单显式启用。
   --reconnect-delay 2 --jsonl -
 .\scripts\z63_debug_cli.ps1 dashboard --once --color never --log-lines 6
 .\scripts\z63_debug_cli.ps1 dashboard --interval 1 --reconnect-delay 2 --color auto
+python -B tools\fenestra_smoke.py --report build\smoke.json
+python -B tools\fenestra_deploy.py --card <CARD_DIR> --src <SRC_DIR> --backup-dir <BACKUP_DIR> --dry-run
 ```
 
 Linux/macOS：
@@ -195,6 +205,22 @@ canonical WLM 的 5×3 健康格（`OK`/`HOLD`/`FAIL`/`WAIT`/`MISS`，断线时
 `w/a/s/d` 方向、`o`/Enter=OK、`m`=菜单、`b`/Backspace=返回、`r`=刷新、
 `q`=退出；POSIX 终端也接受方向键转义序列。看板不显示会话 token、模块
 摘要或 WPD 枚举路径，并转义不可打印日志字符，避免终端控制序列注入。
+
+### 环境体检、安全部署与只读冒烟
+
+- `doctor` 是零依赖轻量宿主环境体检命令（不打开相机）：检查可用内存（`< 6 GiB` 告警）、
+  系统盘可用空间（`< 50 GiB` 告警）、`~/.config/magpie/usage.jsonl` 体积（`> 50 MiB`
+  告警）以及 WPD/WinUSB 后端就绪状态；输出结构化 JSON，不会修改任何文件或硬件。
+- `smoke` / `tools/fenestra_smoke.py` 是严格只读的一键真机冒烟采集器，依次读取
+  `status`、`modules`、`logs`、`menu`、`registers`（兼容 `v2` 与只读 `v1` 自动回退），
+  单项失败时仍保留完整 JSON 报告并以退出码 2 返回；`--report` 仅允许写入新文件。
+- `status` 返回 `enabled=false`、`attached=false`、`modules.total=0` 或
+  `preimage_ok=false` 时，JSON 顶层会附带 `hints` 排查建议。`logs --count` 超出
+  `1..8` 时会提示有效范围及 `--all` 用法。
+- `tools/fenestra_deploy.py` 支持 `--card`、`--src`、`--backup-dir`、`--only` 与
+  `--dry-run`：从不默认指向物理盘符，部署前自动将原卡 `FENESTRA` 完整备份并校验
+  SHA-256；仅原子更新指定产物，严格跳过并保护 `GATE.CFG`、`S_236BBD.*`、`B_236BBD.FLG`
+  与卡根其他文件，结束后逐文件回读校验 SHA-256。
 
 ## 构建与验证
 

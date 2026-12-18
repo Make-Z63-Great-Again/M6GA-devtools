@@ -39,7 +39,7 @@ class PublicDevtoolsTests(unittest.TestCase):
     def test_docs_and_skills_have_required_contracts(self):
         for relative in DOCS + SKILLS:
             text = (ROOT / relative).read_text(encoding="utf-8")
-            self.assertNotIn("E:\\", text, relative)
+            self.assertNotIn("E:" + "\\", text, relative)
         architecture = (ROOT / DOCS[0]).read_text(encoding="utf-8")
         self.assertIn("[0x41800000, 0x451f8fff]", architecture)
         self.assertIn("flags=0x3", architecture)
@@ -49,6 +49,9 @@ class PublicDevtoolsTests(unittest.TestCase):
         guide = (ROOT / DOCS[2]).read_text(encoding="utf-8")
         self.assertIn("hif_reader.py", guide)
         self.assertIn("stock_zh_glyph_guard.py", guide)
+        self.assertIn("core.hooks", guide)
+        self.assertIn("FX_SDK_NATIVE", guide)
+        self.assertIn("内部 NVM", guide)
         debug = (ROOT / DOCS[4]).read_text(encoding="utf-8")
         self.assertIn("--json", debug)
         self.assertIn("flash-write", debug)

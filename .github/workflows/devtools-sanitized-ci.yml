@@ -36,6 +36,7 @@ jobs:
           tests.test_debug_cli_smoke
           tests.test_debug_trace_analyzer
           tests.test_public_devtools
+          tests.test_fenestra_deploy
           tests.test_fenestra_new_wlm
           tests.test_hif_reader
           tests.test_media_meta_validator

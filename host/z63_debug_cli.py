@@ -19,6 +19,7 @@ from ptp_client import Client
 
 BRIDGE_OPERATION = 10
 PROTOCOL_VERSION = 2
+PROTOCOL_VERSION_V1 = 1
 HEADER = 32
 MAX_DATA = 768
 MAX_PAYLOAD = 64
@@ -52,6 +53,7 @@ NOR_WRITE = 19
 NOR_ERASE = 20
 NAND_WRITE = 21
 NAND_ERASE = 22
+V1_OPERATIONS = frozenset((STATUS, REGISTERS, READ_MEMORY, MODULES, LOGS, MENU, TRIGGER))
 
 STATUS_NAMES = {
     0: "ok",
@@ -108,11 +110,14 @@ class DebugBridgeError(RuntimeError):
 
 
 class DebugBridgeClient:
-    def __init__(self, client):
+    def __init__(self, client, *, protocol=None):
         if not isinstance(client, Client):
             raise TypeError("Fenestra Client required")
+        if protocol not in (None, PROTOCOL_VERSION_V1, PROTOCOL_VERSION):
+            raise ValueError("debug bridge protocol must be 1, 2 or None")
         self.client = client
         self.next_request = 0
+        self.protocol_version = PROTOCOL_VERSION if protocol is None else protocol
 
     def hello(self):
         report = self.client.hello()
@@ -120,9 +125,19 @@ class DebugBridgeClient:
             raise RuntimeError("endpoint does not advertise the C2.01 debug bridge")
         return report
 
+    def _exchange(self, version, operation, request_id, arg0, address, arg1, data):
+        raw = struct.pack(
+            "<4sHHIIQII", b"FDBG", version, operation, request_id,
+            arg0, address, arg1, 0,
+        ) + data
+        reply = self.client.query(BRIDGE_OPERATION, raw)
+        if len(reply) < HEADER:
+            raise ValueError("short debug bridge reply")
+        magic, echoed_ver, echoed, echoed_id, status, length, flags, sequence, reserved = \
+            struct.unpack_from("<4sHHIIIIII", reply)
+        return reply, magic, echoed_ver, echoed, echoed_id, status, length, flags, sequence, reserved
+
     def _request(self, operation, *, arg0=0, address=0, arg1=0, data=b""):
-        self.next_request = (self.next_request % 0xFFFFFFFF) + 1
-        request_id = self.next_request
         if not 0 <= address < 1 << 64 or not 0 <= arg0 < 1 << 32 or not 0 <= arg1 < 1 << 32:
             raise ValueError("debug bridge request fields must be uint64/uint32")
         if not isinstance(data, (bytes, bytearray)):
@@ -135,16 +150,24 @@ class DebugBridgeClient:
                 raise ValueError("probe write requires a non-empty payload matching arg1")
         elif data:
             raise ValueError("only probe write carries a payload")
-        raw = struct.pack(
-            "<4sHHIIQII", b"FDBG", PROTOCOL_VERSION, operation, request_id,
-            arg0, address, arg1, 0,
-        ) + data
-        reply = self.client.query(BRIDGE_OPERATION, raw)
-        if len(reply) < HEADER:
-            raise ValueError("short debug bridge reply")
-        magic, version, echoed, echoed_id, status, length, flags, sequence, reserved = \
-            struct.unpack_from("<4sHHIIIIII", reply)
-        if (magic, version, echoed, echoed_id) != (b"FDBR", PROTOCOL_VERSION, operation, request_id):
+        if self.protocol_version == PROTOCOL_VERSION_V1 and operation not in V1_OPERATIONS:
+            raise DebugBridgeError(3, operation)
+        self.next_request = (self.next_request % 0xFFFFFFFF) + 1
+        request_id = self.next_request
+        req_version = self.protocol_version
+        reply, magic, echoed_ver, echoed, echoed_id, status, length, flags, sequence, reserved = \
+            self._exchange(req_version, operation, request_id, arg0, address, arg1, data)
+        if (req_version == PROTOCOL_VERSION and not data and operation in V1_OPERATIONS and
+                (magic, echoed_ver, echoed, echoed_id, status, length, reserved) ==
+                (b"FDBR", PROTOCOL_VERSION_V1, operation, request_id, 4, 0, 0) and
+                flags & 1 and len(reply) == HEADER):
+            self.protocol_version = PROTOCOL_VERSION_V1
+            req_version = PROTOCOL_VERSION_V1
+            self.next_request = (self.next_request % 0xFFFFFFFF) + 1
+            request_id = self.next_request
+            reply, magic, echoed_ver, echoed, echoed_id, status, length, flags, sequence, reserved = \
+                self._exchange(req_version, operation, request_id, arg0, address, arg1, data)
+        if (magic, echoed_ver, echoed, echoed_id) != (b"FDBR", req_version, operation, request_id):
             raise ValueError("debug bridge reply identity differs")
         if reserved or not flags & 1 or length > MAX_DATA or len(reply) != HEADER + length:
             raise ValueError("debug bridge reply bounds/flag differs")
@@ -157,6 +180,37 @@ class DebugBridgeClient:
         if len(data) != 56:
             raise ValueError("debug bridge status length differs")
         values = struct.unpack("<14I", data)
+        if self.protocol_version == PROTOCOL_VERSION_V1:
+            if values[0] != PROTOCOL_VERSION_V1 or values[1] != 1 or values[2] != 0:
+                raise ValueError("debug bridge endpoint is not read-only protocol v1")
+            return {
+                "protocol": values[0],
+                "read_only": True,
+                "write_enabled": False,
+                "scope": "read_only_v1",
+                "flash_write_enabled": False,
+                "nvm_write_enabled": False,
+                "firmware_write_enabled": False,
+                "nor_write_enabled": False,
+                "nor_erase_enabled": False,
+                "nand_write_enabled": False,
+                "nand_erase_enabled": False,
+                "arbitrary_memory_write_enabled": False,
+                "capabilities": [
+                    "registers", "read-memory", "modules", "logs", "menu", "trigger",
+                ],
+                "enabled": bool(values[3]),
+                "attached": bool(values[4]),
+                "modules": {"total": values[5], "active": values[6]},
+                "logs": {"cached": values[7], "dropped": values[8]},
+                "trigger": {
+                    "issue_count": values[9],
+                    "completed_sequence": values[10],
+                    "completed_result": values[11],
+                },
+                "menu_snapshot_ready": bool(values[12]),
+                "preimage_ok": bool(values[13]),
+            }
         if values[0] != PROTOCOL_VERSION or values[1] != 0:
             raise ValueError("debug bridge endpoint is not controlled protocol v2")
         return {
@@ -284,6 +338,38 @@ class DebugBridgeClient:
             else:
                 break
         return {"after": after, "last_sequence": last, "dropped": dropped, "records": records}
+
+    def smoke_snapshot(self):
+        steps = {}
+        collectors = (
+            ("status", self.status),
+            ("modules", lambda: self.modules(8)),
+            ("logs", lambda: self.logs(after=0, all_records=True)),
+            ("menu", self.menu),
+            ("registers", self.registers),
+        )
+        for name, action in collectors:
+            try:
+                steps[name] = {"ok": True, "data": action()}
+            except Exception as error:
+                steps[name] = {
+                    "ok": False,
+                    "error": {
+                        "type": type(error).__name__,
+                        "message": str(error),
+                        "hint": _connection_hint(error),
+                    },
+                }
+        hints = []
+        if steps["status"]["ok"]:
+            hints = _status_hints(steps["status"]["data"])
+        return {
+            "ok": all(step["ok"] for step in steps.values()),
+            "protocol": self.protocol_version,
+            "read_only": True,
+            "steps": steps,
+            "hints": hints,
+        }
 
     def watch_snapshot(self):
         listing = self.modules()
@@ -777,13 +863,44 @@ def forbidden_command(name):
 
 
 READ_ONLY_COMMANDS = {
-    "diagnose", "status", "registers", "read", "modules", "logs", "menu",
-    "config-get", "probe-read", "watch", "tail-log",
+    "diagnose", "doctor", "smoke", "status", "registers", "read", "modules",
+    "logs", "menu", "config-get", "probe-read", "watch", "tail-log",
 }
+
+
+def _status_hints(status):
+    hints = []
+    if not isinstance(status, dict):
+        return hints
+    if not status.get("enabled", True):
+        hints.append(
+            "USB debug is disabled (default on boot). Enable it explicitly in the camera menu.")
+    if not status.get("attached", True):
+        hints.append(
+            "status.attached=false: verify debug_bridge.wlm is loaded, GATE.CFG enables Fenestra, "
+            "and USB Debug is enabled in the camera menu.")
+    modules = status.get("modules")
+    if isinstance(modules, dict) and modules.get("total", 0) == 0:
+        hints.append(
+            "modules.total=0: verify the card FENESTRA directory contains .wlm modules "
+            "and GATE.CFG permits module loading.")
+    if not status.get("preimage_ok", True):
+        hints.append(
+            "preimage_ok=false: firmware preimage mismatch detected; stop controlled writes "
+            "and verify C2.01 target inputs.")
+    return hints
 
 
 def _connection_hint(error):
     text = str(error).lower()
+    if "unsupported" in text or "read_only_v1" in text:
+        return ("Connected endpoint uses read-only protocol v1; remote control and write "
+                "commands require protocol v2.")
+    if "short debug bridge reply" in text or "reply identity differs" in text:
+        return ("USB/PTP reply was incomplete or out of sync; reconnect the camera and close "
+                "other apps that may access it.")
+    if "status length differs" in text:
+        return "Debug bridge status payload size mismatch; confirm C2.01 protocol v1 or v2."
     if "comtypes" in text:
         return "Install Windows host dependencies with: python -m pip install -r requirements-host.txt"
     if "no nikon" in text or "nikon usb" in text or "nikon wpd" in text:
@@ -796,6 +913,177 @@ def _connection_hint(error):
     if "debug bridge" in text or "protocol" in text or "advertise" in text:
         return "Confirm the C2.01 debug_bridge.wlm is loaded and both Fenestra and USB Debug are enabled."
     return "Run `z63-debug diagnose` and verify the USB connection, selected device and firmware build."
+
+
+def _read_available_memory():
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", wintypes.DWORD),
+                ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        state = MEMORYSTATUSEX()
+        state.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(state)):
+            raise OSError("GlobalMemoryStatusEx failed")
+        return int(state.ullAvailPhys), int(state.ullTotalPhys)
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        values = {}
+        for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] in ("MemAvailable:", "MemTotal:"):
+                values[parts[0]] = int(parts[1]) * 1024
+        if "MemAvailable:" in values and "MemTotal:" in values:
+            return values["MemAvailable:"], values["MemTotal:"]
+    return None, None
+
+
+def _system_drive_path():
+    if sys.platform == "win32":
+        drive = os.environ.get("SystemDrive", "C:").rstrip("\\/")
+        return drive + os.sep
+    return os.sep
+
+
+def run_doctor(*, serial=None, device_index=None, magpie_usage_path=None,
+               disk_path=None, min_ram_gb=6.0, min_disk_gb=50.0,
+               max_usage_mb=50.0):
+    """Run lightweight read-only host environment checks."""
+    import shutil
+
+    warnings = []
+
+    try:
+        avail_bytes, total_bytes = _read_available_memory()
+    except Exception as error:
+        memory = {"status": "unknown", "error": str(error), "threshold_gb": min_ram_gb}
+    else:
+        if avail_bytes is None:
+            memory = {"status": "unknown", "threshold_gb": min_ram_gb}
+        else:
+            avail_gb = round(avail_bytes / (1024 ** 3), 2)
+            total_gb = round(total_bytes / (1024 ** 3), 2) if total_bytes else None
+            mem_ok = avail_bytes >= int(min_ram_gb * (1024 ** 3))
+            memory = {
+                "status": "ok" if mem_ok else "warn",
+                "available_bytes": avail_bytes,
+                "available_gb": avail_gb,
+                "total_gb": total_gb,
+                "threshold_gb": min_ram_gb,
+            }
+            if not mem_ok:
+                warnings.append(
+                    f"Available memory is {avail_gb} GiB (< {min_ram_gb} GiB threshold); "
+                    "close heavy apps before builds or long debug sessions.")
+
+    target_disk = disk_path if disk_path is not None else _system_drive_path()
+    try:
+        usage = shutil.disk_usage(target_disk)
+        free_gb = round(usage.free / (1024 ** 3), 2)
+        total_gb = round(usage.total / (1024 ** 3), 2)
+        disk_ok = usage.free >= int(min_disk_gb * (1024 ** 3))
+        disk = {
+            "status": "ok" if disk_ok else "warn",
+            "path": str(target_disk),
+            "free_bytes": int(usage.free),
+            "free_gb": free_gb,
+            "total_gb": total_gb,
+            "threshold_gb": min_disk_gb,
+        }
+        if not disk_ok:
+            warnings.append(
+                f"System disk free space on {target_disk} is {free_gb} GiB "
+                f"(< {min_disk_gb} GiB threshold).")
+    except OSError as error:
+        disk = {
+            "status": "unknown",
+            "path": str(target_disk),
+            "error": str(error),
+            "threshold_gb": min_disk_gb,
+        }
+
+    usage_path = (Path(magpie_usage_path) if magpie_usage_path is not None
+                  else Path.home() / ".config" / "magpie" / "usage.jsonl")
+    usage_label = (str(magpie_usage_path) if magpie_usage_path is not None
+                   else "~/.config/magpie/usage.jsonl")
+    if usage_path.is_file():
+        size_bytes = int(usage_path.stat().st_size)
+        size_mb = round(size_bytes / (1024 ** 2), 2)
+        usage_ok = size_bytes <= int(max_usage_mb * (1024 ** 2))
+        magpie_usage = {
+            "status": "ok" if usage_ok else "warn",
+            "path": usage_label,
+            "exists": True,
+            "bytes": size_bytes,
+            "size_mb": size_mb,
+            "threshold_mb": max_usage_mb,
+        }
+        if not usage_ok:
+            warnings.append(
+                f"magpie usage.jsonl is {size_mb} MiB (> {max_usage_mb} MiB threshold); "
+                "consider rotating or archiving it.")
+    else:
+        magpie_usage = {
+            "status": "ok",
+            "path": usage_label,
+            "exists": False,
+            "bytes": 0,
+            "size_mb": 0.0,
+            "threshold_mb": max_usage_mb,
+        }
+
+    try:
+        from ptp_wpd import diagnose_wpd
+        wpd = diagnose_wpd(serial=serial, device_index=device_index)
+    except Exception as error:
+        wpd = {"ready": False, "error": str(error), "hints": [_connection_hint(error)]}
+    try:
+        from ptp_winusb import diagnose_winusb
+        winusb = diagnose_winusb(serial=serial, device_index=device_index)
+    except Exception as error:
+        winusb = {"ready": False, "error": str(error), "hints": [_connection_hint(error)]}
+    selected = "wpd" if wpd.get("ready") else ("winusb" if winusb.get("ready") else None)
+    backends = {
+        "status": "ok" if selected else "warn",
+        "selected_backend": selected,
+        "wpd": {
+            "ready": bool(wpd.get("ready")),
+            "backend": wpd.get("backend"),
+            "nikon_interfaces": wpd.get("nikon_interfaces", 0),
+            "error": wpd.get("error"),
+        },
+        "winusb": {
+            "ready": bool(winusb.get("ready")),
+            "nikon_interfaces": winusb.get("nikon_interfaces", 0),
+            "error": winusb.get("error"),
+        },
+    }
+    if not selected:
+        warnings.append(
+            "No Nikon WPD or WinUSB interface is currently ready; reconnect the camera "
+            "or run `diagnose` for detailed backend hints.")
+
+    return {
+        "status": "warn" if warnings else "ok",
+        "healthy": not warnings,
+        "memory": memory,
+        "disk": disk,
+        "magpie_usage": magpie_usage,
+        "backends": backends,
+        "warnings": warnings,
+    }
 
 
 def _ansi(text, code):
@@ -1347,8 +1635,8 @@ def main(argv=None):
     parser.add_argument("command", choices=sorted(FORBIDDEN_COMMANDS | {
         "status", "registers", "read", "modules", "logs", "menu", "trigger",
         "key", "toggle", "run-test", "config-get", "config-set",
-        "probe-read", "probe-write", "pipeline", "diagnose", "watch",
-        "tail-log", "dashboard"}))
+        "probe-read", "probe-write", "pipeline", "diagnose", "doctor", "smoke",
+        "watch", "tail-log", "dashboard"}))
     parser.add_argument("--address", type=lambda value: int(value, 0))
     parser.add_argument("--length", type=lambda value: int(value, 0), default=256)
     parser.add_argument("--output", type=Path)
@@ -1371,7 +1659,8 @@ def main(argv=None):
                         help="emit deterministic JSON (the default; explicit for wrappers)")
     parser.add_argument("--keys", help="comma-separated whitelist keys for pipeline")
     parser.add_argument("--key-delay", type=float, default=0.2)
-    parser.add_argument("--report", type=Path, help="exclusive new JSON report path for pipeline")
+    parser.add_argument("--report", type=Path, help="exclusive new JSON report path for pipeline/smoke")
+    parser.add_argument("--magpie-usage", type=Path, help="doctor: override magpie usage.jsonl path")
     parser.add_argument("--interval", type=float, default=1.0,
                         help="watch/tail-log polling interval in seconds")
     parser.add_argument("--cycles", type=int, default=0,
@@ -1422,9 +1711,11 @@ def main(argv=None):
         parser.error("--after is only valid with logs or tail-log")
     if args.command != "logs" and (args.count != 8 or args.all_records):
         parser.error("--count/--all are only valid with logs")
-    if args.command in ("logs", "tail-log") and (
-            args.after < 0 or args.after >= 1 << 64 or not 1 <= args.count <= 8):
-        parser.error("invalid log cursor/count")
+    if args.command in ("logs", "tail-log"):
+        if args.after < 0 or args.after >= 1 << 64:
+            parser.error("--after must be a uint64 log cursor (0..18446744073709551615)")
+        if not 1 <= args.count <= 8:
+            parser.error("--count must be 1..8 (use --all to fetch all buffered log records)")
     if args.command == "modules" and not 1 <= args.page_size <= 8:
         parser.error("--page-size must be 1..8")
     if args.command != "trigger" and (args.action != "selftest" or args.no_wait):
@@ -1469,6 +1760,13 @@ def main(argv=None):
     else:
         probe_data = b""
     pipeline_keys = None
+    if args.command in ("pipeline", "smoke"):
+        if args.report is not None and (args.report.exists() or args.report.is_symlink()):
+            parser.error("--report must not already exist")
+    elif args.report is not None:
+        parser.error("--report is only valid with pipeline or smoke")
+    if args.command != "doctor" and args.magpie_usage is not None:
+        parser.error("--magpie-usage is only valid with doctor")
     if args.command == "pipeline":
         text = args.keys if args.keys is not None else "menu,right,ok,back"
         pipeline_keys = tuple(part.strip().lower() for part in text.split(",") if part.strip())
@@ -1476,15 +1774,11 @@ def main(argv=None):
             parser.error("pipeline --keys must be a non-empty comma-separated whitelist sequence")
         if not 0.0 <= args.key_delay <= 5.0:
             parser.error("--key-delay must be 0..5 seconds")
-        if args.report is not None and (args.report.exists() or args.report.is_symlink()):
-            parser.error("--report must not already exist")
     else:
         if args.keys is not None:
             parser.error("--keys is only valid with pipeline")
         if args.key_delay != 0.2:
             parser.error("--key-delay is only valid with pipeline")
-        if args.report is not None:
-            parser.error("--report is only valid with pipeline")
     is_monitor = args.command in ("watch", "tail-log")
     is_dashboard = args.command == "dashboard"
     if is_monitor or is_dashboard:
@@ -1520,6 +1814,31 @@ def main(argv=None):
             parser.error("--log-lines is only valid with dashboard")
     if not 0 < args.timeout <= 300:
         parser.error("--timeout must be 0..300 seconds")
+
+    if args.command == "doctor":
+        result = run_doctor(
+            serial=args.serial,
+            device_index=args.device_index,
+            magpie_usage_path=args.magpie_usage,
+        )
+        summary = {
+            "command": "doctor",
+            "ok": True,
+            "healthy": bool(result.get("healthy")),
+            "read_only": True,
+            "command_is_read_only": True,
+            "flash_write": False,
+            "nvm_write": False,
+            "firmware_write": False,
+            "nor_write": False,
+            "nor_erase": False,
+            "nand_write": False,
+            "nand_erase": False,
+            "arbitrary_memory_write": False,
+            "result": result,
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
 
     if args.command == "diagnose":
         from ptp_transport import transport_options
@@ -1622,13 +1941,16 @@ def main(argv=None):
                 }
             elif args.command == "probe-write":
                 result = bridge.probe_write(args.offset, probe_data)
+            elif args.command == "smoke":
+                result = bridge.smoke_snapshot()
             else:
                 result = bridge.pipeline(
                     pipeline_keys, args.module or "cfgmenu", args.key_delay)
             summary = {
                 "command": args.command,
-                "ok": bool(result.get("ok", True)) if args.command == "pipeline" else True,
-                "read_only": False,
+                "ok": bool(result.get("ok", True)) if args.command in ("pipeline", "smoke") else True,
+                "read_only": bridge.protocol_version == PROTOCOL_VERSION_V1 or args.command == "smoke",
+                "protocol": bridge.protocol_version,
                 "command_is_read_only": args.command in READ_ONLY_COMMANDS,
                 "flash_write": False,
                 "nvm_write": False,
@@ -1642,9 +1964,15 @@ def main(argv=None):
                 "payload_limit": hello.get("payload_limit"),
                 "result": result,
             }
+            if args.command == "status":
+                hints = _status_hints(result)
+                if hints:
+                    summary["hints"] = hints
+            elif args.command == "smoke" and result.get("hints"):
+                summary["hints"] = list(result["hints"])
             if hello.get("model"):
                 summary["model"] = hello["model"]
-            if args.command == "pipeline" and not summary["ok"]:
+            if args.command in ("pipeline", "smoke") and not summary["ok"]:
                 exit_code = 2
             if args.report is not None:
                 with args.report.open("xb") as stream:

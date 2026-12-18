@@ -16,6 +16,8 @@ description: Operate the Z6III C2.01 controlled debug bridge CLI with JSON outpu
 
    ```powershell
    .\scripts\z63_debug_cli.ps1 diagnose --json
+   .\scripts\z63_debug_cli.ps1 doctor --json
+   .\scripts\z63_debug_cli.ps1 smoke --json
    .\scripts\z63_debug_cli.ps1 status --json
    .\scripts\z63_debug_cli.ps1 modules --json
    .\scripts\z63_debug_cli.ps1 logs --all --json
@@ -27,16 +29,23 @@ description: Operate the Z6III C2.01 controlled debug bridge CLI with JSON outpu
    .\scripts\z63_debug_cli.ps1 watch --cycles 5 --jsonl -
    .\scripts\z63_debug_cli.ps1 tail-log --after 0 --cycles 1 --jsonl -
    .\scripts\z63_debug_cli.ps1 dashboard --once --color never
+   python -B tools\fenestra_smoke.py --report build\smoke.json
+   python -B tools\fenestra_deploy.py --card <CARD_DIR> --src <SRC_DIR> --backup-dir <BACKUP_DIR> --dry-run
    ```
 
-3. 只在允许范围操作：DDR 只读、256 B debug scratch、白名单按键/健康测试、
+3. 客户端默认使用受控协议 `v2`；遇 `v1` 固件会自动协商回退为只读 `v1` 模式并在本地
+   拒绝控制/写命令。`status` 出现 `attached=false` 或 `modules.total=0` 时按 JSON
+   `hints` 逐项排查。
+4. 只在允许范围操作：DDR 只读、256 B debug scratch、白名单按键/健康测试、
    已加载 WLM 的运行时暂停/恢复、`GATE.CFG` 卡文件读写回读。
-4. 保持同一错误重试的 `request_id` 幂等；同号不同内容应得到 `integrity`，
+5. 保持同一错误重试的 `request_id` 幂等；同号不同内容应得到 `integrity`，
    不要绕过协议直接重放副作用。
-5. Windows WPD 默认优先 comtypes，不可用或 COM 模式冲突时自动回退纯
+6. Windows WPD 默认优先 comtypes，不可用或 COM 模式冲突时自动回退纯
    ctypes vtable 驱动，无 Nikon WPD 接口时自动回退纯 ctypes WinUSB；
    WPD 与 WinUSB 均可零外部依赖直连（严格只读、禁写 Flash）。
    `c98c21e` 下 USB 调试需先在相机菜单显式启用。
+7. 如需更新测试卡，先用 `tools/fenestra_deploy.py --dry-run` 预演并核对
+   `skipped_protected`；严禁覆盖 `GATE.CFG`、`S_236BBD.*`、`B_236BBD.FLG` 与卡根其他文件。
 
 ## 绝对红线
 

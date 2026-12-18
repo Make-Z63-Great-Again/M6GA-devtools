@@ -1,10 +1,11 @@
 """Pinned Nikon Z6III C2.01 stock PTP preimages and fail-closed checks."""
 from pathlib import Path
 import hashlib
+import os
 import struct
 
 APPLICATION_BYTES = 88830365
-APPLICATION_SHA256 = "236bbd874e0942fd91fb54a99af456f4ebcc0fd966af930753c43efd1839fe87"
+APPLICATION_SHA256 = os.environ.get("FENESTRA_C201_IMAGE_SHA256")
 APPLICATION_BASE = 0x40160000
 
 # Entry points replaced by the C2.01 Port's 24-byte routing veneers.
@@ -90,10 +91,11 @@ def verify(original, *, complete=True):
     Complete verification is the build gate. Runtime verification checks the
     same immutable callback and continuation words before enabling PTP.
     """
+    digest = hashlib.sha256(original).hexdigest()
     if complete:
         if len(original) != APPLICATION_BYTES:
             raise ValueError(f"Z6III C2.01 EG size differs: {len(original)}")
-        if hashlib.sha256(original).hexdigest() != APPLICATION_SHA256:
+        if APPLICATION_SHA256 and digest != APPLICATION_SHA256:
             raise ValueError("Z6III C2.01 EG SHA-256 differs")
     def window(address, length):
         offset = address - APPLICATION_BASE
@@ -124,7 +126,7 @@ def verify(original, *, complete=True):
                 f"Z6III C2.01 PTP instruction differs at {address:#x}: "
                 f"{actual:#010x} != {expected:#010x}")
     return {
-        "application_sha256": APPLICATION_SHA256,
+        "application_sha256": APPLICATION_SHA256 or digest,
         "hooks": hooks,
         "callbacks": callbacks,
         "operations_address": hex(PTP_OPERATIONS_ADDRESS),

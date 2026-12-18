@@ -25,7 +25,9 @@ C2.01 阶段 6、原生菜单、MiSans 与受控 debug bridge 的最新约束。
 | `tools/fenestra_new_wlm.py` | 零外部依赖生成标准 WLM 脚手架、manifest、前像占位和宿主测试 |
 | `host/ptp_wpd.py` | Windows WPD 传输；comtypes 不可用时自动回退纯 ctypes vtable 驱动 |
 | `host/ptp_winusb.py` | Windows WinUSB 纯 ctypes 传输与双路 diagnose 回退 |
-| `host/z63_debug_cli.py` | 受控诊断、pipeline、watch、tail-log 与 JSONL 流式监控 |
+| `host/z63_debug_cli.py` | 受控诊断（含 FDBG v1 只读回退）、doctor、smoke、pipeline、watch、tail-log 与 dashboard |
+| `tools/fenestra_deploy.py` | 安全卡部署：自动备份原卡 FENESTRA、保护关键配置/状态文件、逐文件 SHA-256 校验 |
+| `tools/fenestra_smoke.py` | 只读真机冒烟入口：一键采集 status/modules/logs/menu/registers 并输出 JSON 报告 |
 | `tools/fenestra_ui_lint.py` | 检查 UI 文本、宽度预算、编码和字形覆盖 |
 | `tools/w2_memory_map_audit.py` | 静态检查内存区间边界、对齐和重叠 |
 | `tools/zh_font_bench.py`, `tools/zh_layout_stress.py` | 字库查询和版式压力测试 |
@@ -35,6 +37,12 @@ C2.01 阶段 6、原生菜单、MiSans 与受控 debug bridge 的最新约束。
 | `tools/nef_xmp_sidecar_tool.py` | 照片裁切/反挤压 XMP 边车校验 |
 
 这些工具只读本地合成输入，不连接相机，不加载原厂原像，也不写卡。
+
+面向协作者的 C2.01 非 portable 扩展可使用 `core.hooks` 与
+`FX_SDK_NATIVE`（`0x80000`）能力位；生成器默认仍保持 portable
+`0x310000` 脚手架。Flash/NOR/NAND 写擦除、内部 NVM 写、刷机与任意地址写
+始终禁止。公开包不内嵌原厂整机 SHA-256；需要整机绑定时在本地设置
+`FENESTRA_C201_IMAGE_SHA256`，窗口前像仍逐字节校验。
 
 ## 快速命令
 
@@ -92,6 +100,8 @@ python -B tools\stock_zh_glyph_guard.py `
 
 ```powershell
 .\scripts\z63_debug_cli.ps1 status --json
+.\scripts\z63_debug_cli.ps1 doctor --json
+.\scripts\z63_debug_cli.ps1 smoke --json
 .\scripts\z63_debug_cli.ps1 config-get --key 0 --json
 .\scripts\z63_debug_cli.ps1 flash-write --json
 .\scripts\z63_debug_cli.ps1 diagnose --json
@@ -99,6 +109,8 @@ python -B tools\stock_zh_glyph_guard.py `
 .\scripts\z63_debug_cli.ps1 watch --cycles 5 --jsonl -
 .\scripts\z63_debug_cli.ps1 tail-log --after 0 --cycles 1 --jsonl -
 .\scripts\z63_debug_cli.ps1 dashboard --once --color never
+python -B tools\fenestra_deploy.py --card <CARD_DIR> --src <SRC_DIR> --dry-run
+python -B tools\fenestra_smoke.py --report build\smoke.json
 ```
 
 Linux/macOS shell 入口为 `scripts/z63_debug_cli.sh`。包装脚本只定位仓库根

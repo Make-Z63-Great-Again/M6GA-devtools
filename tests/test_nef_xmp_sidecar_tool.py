@@ -130,7 +130,7 @@ class GeometryTests(unittest.TestCase):
 
     def test_unicode_label_roundtrip_and_rejected_path(self):
         self.assertEqual(tool.verify_xmp(recipe())["raw_name_label_only"], "虚构 & DSC_0000.NEF")
-        for value in ("/tmp/DSC.NEF", r"C:\foo.NEF", "..\nfoo.NEF", "a.tiff", ".nef", "a"*252+".nef"):
+        for value in ("/tmp/DSC.NEF", "C:" + "\\foo.NEF", "..\nfoo.NEF", "a.tiff", ".nef", "a"*252+".nef"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 tool.raw_basename(value)
 

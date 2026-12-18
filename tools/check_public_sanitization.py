@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject private host paths and private input references in public deliverables."""
+"""Reject private paths, secrets, firmware artifacts, and binaries in the public bundle."""
 
 from __future__ import annotations
 
@@ -8,56 +8,83 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PUBLIC = (
-    ".github/workflows",
-    "README.md",
-    "docs/fenestra-dev",
-    "docs/z63-debug-bridge.md",
-    "skills",
-    "scripts",
-)
+MAX_FILE_BYTES = 256 * 1024
+BLOCKED_SUFFIXES = {
+    ".7z", ".a", ".bin", ".bi", ".dll", ".exe", ".gz", ".hif",
+    ".img", ".key", ".nlb", ".o", ".p12", ".pem", ".pfx", ".pyc", ".raw",
+    ".rom", ".so", ".tar", ".wasm", ".wlm", ".zplugin", ".zip",
+}
 PATTERNS = (
-    re.compile(r"(?<![A-Za-z])[C-Z]:\\"),
-    re.compile(r"(?<!<)/Users/"),
-    re.compile(r"(?<!<)/home/"),
-    re.compile(r"\bZ63_STOCK_EG_201\b"),
-    re.compile(r"\bFENESTRA_Z63_ORIGINAL\b"),
-    re.compile(r"\beg\.bi\b"),
-    re.compile(r"\b236bbd87[0-9a-fA-F]*\b"),
-    re.compile(r"\bbackup-E-\d{8}\b"),
+    ("windows_host_path", re.compile(r"(?<![A-Za-z])[C-Z]:\\")),
+    ("posix_host_path", re.compile(r"(?<!<)/(?:Users|home|root)/")),
+    ("msys_host_path", re.compile(r"(?i)/(?:c|mnt/c)/(?:Users|WorkSpace)/")),
+    ("private_firmware_env", re.compile(r"\b(?:Z63_STOCK_EG_201|FENESTRA_Z63_ORIGINAL)\b")),
+    ("firmware_filename", re.compile(r"(?i)\b(?:eg|stock-eg|eg2010_0200i1)\.bi\b")),
+    ("firmware_hash", re.compile(r"(?i)236bbd87[0-9a-f]*")),
+    ("backup_path", re.compile(r"\bbackup-E-\d{8}\b")),
+    ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("github_token", re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]{16,}\b")),
+    ("api_token", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("secret_assignment", re.compile(
+        r"(?i)\b(?:password|passwd|secret|api[_-]?key|access[_-]?token)\b"
+        r"\s*[:=]\s*[\"'][^\"'\s]{8,}[\"']")),
+    ("private_domain", re.compile(
+        r"(?i)\b(?:[a-z0-9-]+\.(?:local|lan|internal)|localhost|home\.arpa)\b")),
+    ("private_ip", re.compile(
+        r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+        r"192\.168\.\d{1,3}\.\d{1,3}|"
+        r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
 )
 
 
 def files():
-    for relative in PUBLIC:
-        path = ROOT / relative
-        if path.is_file():
-            yield path
-        elif path.is_dir():
-            yield from sorted(path.rglob("*"))
+    for path in sorted(ROOT.rglob("*")):
+        if ".git" in path.parts or path.resolve() == Path(__file__).resolve():
+            continue
+        yield path
 
 
 def main():
     findings = []
+    scanned = 0
     for path in files():
-        if not path.is_file() or path.suffix.lower() not in {
-                ".md", ".py", ".ps1", ".sh", ".yml", ".yaml"}:
+        if not path.is_file():
+            continue
+        relative = path.relative_to(ROOT).as_posix()
+        if path.is_symlink():
+            findings.append((relative, 0, "symlink", ""))
+            continue
+        if path.suffix.lower() in BLOCKED_SUFFIXES:
+            findings.append((relative, 0, "blocked_binary_or_secret_extension", ""))
+            continue
+        data = path.read_bytes()
+        if len(data) > MAX_FILE_BYTES:
+            findings.append((relative, 0, "file_too_large", f"{len(data)} bytes"))
+            continue
+        if b"\x00" in data:
+            findings.append((relative, 0, "binary_content", ""))
             continue
         try:
-            text = path.read_text(encoding="utf-8")
+            text = data.decode("utf-8")
         except UnicodeDecodeError:
+            findings.append((relative, 0, "non_utf8_content", ""))
             continue
+        scanned += 1
         for number, line in enumerate(text.splitlines(), 1):
-            for pattern in PATTERNS:
+            for name, pattern in PATTERNS:
                 if pattern.search(line):
-                    findings.append((path.relative_to(ROOT).as_posix(), number,
-                                     pattern.pattern, line.strip()))
+                    findings.append((relative, number, name, line.strip()))
     if findings:
-        for relative, number, pattern, line in findings:
-            print(f"{relative}:{number}: {pattern}: {line}", file=sys.stderr)
+        for relative, number, name, line in findings:
+            location = f"{relative}:{number}" if number else relative
+            print(f"{location}: {name}: {line}", file=sys.stderr)
         print(f"sanitization failed: {len(findings)} finding(s)", file=sys.stderr)
         return 1
-    print("sanitization passed: no private path, key, or firmware reference")
+    print(
+        f"sanitization passed: 0 violations across {scanned} UTF-8 text files "
+        "(private paths, secrets, firmware references, large binaries)"
+    )
     return 0
 
 

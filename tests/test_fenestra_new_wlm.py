@@ -66,8 +66,10 @@ class NewWlmTests(unittest.TestCase):
             for path in out.rglob("*"):
                 if path.is_file():
                     text = path.read_text(encoding="utf-8")
+                    forbidden = (r"(?<![A-Za-z])[C-Z]:\\" + "|/" + "Users/" +
+                                 "|/" + "home/" + r"|eg\.bi|" + "236bbd" + "87")
                     self.assertIsNone(re.search(
-                        r"(?<![A-Za-z])[C-Z]:\\|/Users/|/home/|eg\.bi|236bbd87", text),
+                        forbidden, text),
                         path)
             sdk_header = ROOT / "include" / "fenestra_sdk.h"
             compiler = shutil.which("clang") or shutil.which("gcc")

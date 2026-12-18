@@ -1,6 +1,6 @@
 ---
 name: z63-fenestra-dev
-description: Develop, attach, localize, build, and verify Z6III C2.01 Fenestra EL0 WLM plugins without touching physical cards, private firmware dumps, or QEMU gdbstub.
+description: Develop, attach, localize, build, and verify Z6III C2.01 Fenestra WLM plugins, including collaborator-enabled hook and native capability bits, without private firmware dumps or QEMU gdbstub.
 ---
 
 # Z63 Fenestra Developer
@@ -14,12 +14,15 @@ description: Develop, attach, localize, build, and verify Z6III C2.01 Fenestra E
 
 ## 操作顺序
 
-1. **确认边界。** 只在独立工作分支改动指定文件；不刷卡、不写卡、不刷机、
-   不 `git push`、不启动 QEMU，不写入本机绝对路径、密钥、序列号或原厂/
-   字体二进制引用。需要授权只读输入时只通过本地命令参数传入。
+1. **确认边界。** 在独立工作分支改动指定文件；可在自己的测试卡上部署
+   `A:\FENESTRA\` 卡文件（先做 `--dry-run`），可运行 QEMU 和正常提交/推送。
+   严禁 Flash/NOR/NAND 写入或擦除、内部 NVM 写、刷机与任意地址写；不写入
+   本机绝对路径、密钥、序列号或原厂/字体二进制引用。
 2. **建 `.wlm`。** 从反复进入的 `fenestra_module_entry()` 状态机开始；
-   纯 EL0 命名服务先走 `--portable`，不要伪造 C2.02 目标。保留 `FX_BUSY`、
-   provider 失败和恢复路径。
+   纯 EL0 命名服务先走 `--portable`，不要伪造 C2.02 目标。面向协作者的
+   hook/native 扩展可使用 `core.hooks` 与 `FX_SDK_NATIVE`（`0x80000`）
+   能力位，但须使用非 portable 构建并遵守租约与生命周期规则。保留
+   `FX_BUSY`、provider 失败和恢复路径。
 3. **接原生菜单。** Fenestra 仅管理开关/状态/重置/Back；参数挂 Nikon 原生页。
    复制 descriptor/rows/events/导航表，不原地改 stock。复制行后必须清
    `word[4]` 的 `0x221d` 并设置 `0x40`，规避 bit 9（`0x200`）绕过
@@ -40,6 +43,8 @@ description: Develop, attach, localize, build, and verify Z6III C2.01 Fenestra E
 ## 完成检查
 
 - 每个新增 hook/table/leaf 有明确前像门禁；阶段 6 与 `flags=0x3` 规则有测试。
+- 使用 hook/native 能力位时保留租约、回滚与生命周期证据；不借该授权绕过
+  Flash/NOR/NAND、刷机或内部 NVM 红线。
 - 原生菜单清 bit 9，启用/关闭均能回退 stock 页面、文本和事件。
 - MiSans 覆盖检查有明确输入与结果；缺证据或失败时保留 stock 字体。
 - 文档、Skill、CLI 包装和输出样例无本机绝对路径、密钥或私有固件引用。

@@ -16,8 +16,12 @@
    fail closed。`0x3` 不是绕过检查的开关。
 4. **中文默认可用但可回退。** 合法 MiSans 转成 `ZH_CN.HIF`；字体缺失或
    校验失败时保留 stock 字体。字体文件不提交到源码仓库。
-5. **调试接口只做受控 RAM/卡配置操作。** 严禁 Flash/NOR/NAND 写入或擦除、
-   任意地址写内存、刷机、写卡和 `git push`。
+5. **插件能力与调试接口分离。** 面向协作者开放 `core.hooks` 与
+   `FX_SDK_NATIVE`（`0x80000`）能力位；非 portable 的 C2.01 扩展或 Port
+   可声明 hook 与 native resident entry，但仍须保留前像、owner/generation
+   租约、回滚和生命周期门禁。调试接口仍只做受控 RAM/卡配置操作，严禁
+   Flash/NOR/NAND 写入或擦除、内部 NVM 写入、任意地址写内存和刷机。
+   自动化检查不触摸测试卡。
 
 ## 1. 新建 `.wlm`
 
@@ -109,6 +113,8 @@ python -B -m unittest tests.test_z63_item51 tests.test_z63_debug_bridge `
 `debug_bridge.wlm` 需在菜单中显式启用；默认关闭。主机侧统一使用
 `scripts/z63_debug_cli.ps1` 或 `scripts/z63_debug_cli.sh`，输出 JSON；命令、
 `--json` 样例及拒绝矩阵见 [debug bridge 指南](../z63-debug-bridge.md)。
+debug bridge 仍不暴露通用 native-call；上文 native 授权仅针对插件和 Port
+开发能力位。
 
 ## 6. 完成检查
 
