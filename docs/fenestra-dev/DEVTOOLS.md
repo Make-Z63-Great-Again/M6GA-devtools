@@ -97,6 +97,7 @@ python -B tools\stock_zh_glyph_guard.py `
 .\scripts\z63_debug_cli.ps1 pipeline --keys menu,right,ok,back --module cfgmenu --json
 .\scripts\z63_debug_cli.ps1 watch --cycles 5 --jsonl -
 .\scripts\z63_debug_cli.ps1 tail-log --after 0 --cycles 1 --jsonl -
+.\scripts\z63_debug_cli.ps1 dashboard --once --color never
 ```
 
 Linux/macOS shell 入口为 `scripts/z63_debug_cli.sh`。包装脚本只定位仓库根

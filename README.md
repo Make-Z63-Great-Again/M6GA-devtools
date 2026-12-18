@@ -9,7 +9,8 @@ public `Z63-Ultra/fenestra-devtools` layout.
   devtools guides, including stage-6 `[0x41800000, 0x451f8fff]`, `flags=0x3`,
   native-menu bit 9 and MiSans coverage rules.
 - `docs/z63-debug-bridge.md`: controlled debug bridge manual and `--json`
-  examples, including `diagnose`, `pipeline`, `watch` and `tail-log`.
+  examples, including `diagnose`, `pipeline`, `watch`, `tail-log` and
+  `dashboard`.
 - `host/`: read-only PTP client, controlled debug CLI and C2.01 preimage
   profiles.
 - `host/ptp_wpd.py`: comtypes WPD client with pure-ctypes COM vtable fallback.
@@ -34,6 +35,32 @@ python -B -m unittest discover -s tests -p "test_*.py" -v
 
 ```powershell
 .\scripts\z63_debug_cli.ps1 status --json
+.\scripts\z63_debug_cli.ps1 diagnose --json
+.\scripts\z63_debug_cli.ps1 dashboard --once --color never
 ```
 
-The wrapper never grants arbitrary memory writes or Flash/NOR/NAND writes.
+## Windows WPD transport
+
+Windows does not require third-party packages for WPD access. `host/ptp_wpd.py`
+uses `comtypes` when available and automatically falls back to a pure
+standard-library `ctypes` COM vtable driver over the Windows Portable Device
+interfaces and `CfgMgr32` enumeration. Force either backend with
+`FENESTRA_WPD_BACKEND=ctypes` or `FENESTRA_WPD_BACKEND=comtypes`.
+`diagnose` only enumerates interfaces, selects an unambiguous Nikon path and
+emits JSON hints without opening the camera.
+
+## Safety boundary
+
+- No Flash, NOR or NAND write/erase is implemented. The wire protocol denies
+  `WRITE_MEMORY`, `FLASH_WRITE/ERASE`, `NOR_WRITE/ERASE` and
+  `NAND_WRITE/ERASE`; CLI commands with those names return exit code 2 before
+  opening USB/PTP.
+- No arbitrary memory write, internal NVM write, firmware loading, shell or
+  native-call operation is exposed.
+- Diagnostics and streaming (`status`, `registers`, `read`, `modules`, `logs`,
+  `menu`, `diagnose`, `watch`, `tail-log`, `dashboard`) are read-only. RAM reads
+  are bounded to the C2.01 DDR window and probe each touched 4 KiB page.
+- Controlled mutations are limited to whitelisted remote keys, module runtime
+  pause/resume/health smoke, a 256-byte debug scratch buffer and the card file
+  `A:\FENESTRA\GATE.CFG`. They are gated by attachment, preimage checks,
+  whitelist and idempotent request IDs.

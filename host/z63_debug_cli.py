@@ -9,6 +9,7 @@ import argparse
 import difflib
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -82,6 +83,19 @@ KEY_MASKS = {
     "menu": 1 << 31,
     "back": 1 << 30,
 }
+WLM_IDS = (
+    "ai_model_switch", "battery_guard", "cfgmenu", "compose", "debug_bridge",
+    "false_color", "gyro_gcsv", "h265_quality", "nraw_tier", "paired_hdr",
+    "photo_presets", "prores_ctrl", "r3d_ne", "raw_quality", "video_color_lut",
+)
+
+
+def _canonical_wlm_name(name):
+    stem = str(name).strip().lower().removesuffix(".wlm")
+    if stem in WLM_IDS:
+        return stem
+    matches = [candidate for candidate in WLM_IDS if len(stem) >= 10 and candidate.startswith(stem)]
+    return matches[0] if len(matches) == 1 else stem
 
 
 class DebugBridgeError(RuntimeError):
@@ -280,6 +294,60 @@ class DebugBridgeClient:
             "menu": self.menu(),
         }
 
+    def dashboard_snapshot(self, *, model=None, firmware=None, log_lines=6):
+        if not 1 <= log_lines <= 16:
+            raise ValueError("dashboard log_lines must be 1..16")
+        status = self.status()
+        listing = self.modules()
+        health_error = None
+        try:
+            health = self.run_test("all")
+            checks = {
+                _canonical_wlm_name(check["module"]): check
+                for check in health["checks"]
+            }
+        except Exception as error:
+            checks = {}
+            health_error = f"{type(error).__name__}: {error}"
+        logs = self.logs(after=0, all_records=True)
+        loaded = {}
+        for entry in listing["modules"]:
+            name = _canonical_wlm_name(entry["file"])
+            loaded[name] = entry
+        tiles = []
+        for name in WLM_IDS:
+            entry = loaded.get(name)
+            check = checks.get(name)
+            if entry is None:
+                state = "MISS"
+            elif check is None:
+                state = "ERR" if health_error else "WAIT"
+            elif check["result"] != 0 or check["phase_name"] == "fault":
+                state = "FAIL"
+            elif check["phase_name"] != "active" or not check["entered"]:
+                state = "WAIT"
+            elif not check["runtime_enabled"]:
+                state = "HOLD"
+            else:
+                state = "OK"
+            tiles.append({
+                "name": name,
+                "state": state,
+                "loaded": entry is not None,
+                "runtime_enabled": bool(check["runtime_enabled"]) if check else None,
+                "result": check["result"] if check else None,
+            })
+        return {
+            "connected": True,
+            "model": model,
+            "firmware": firmware,
+            "status": status,
+            "wlm": tiles,
+            "logs": logs["records"][-log_lines:],
+            "log_dropped": logs["dropped"],
+            "health_error": health_error,
+        }
+
     def menu(self):
         data, _ = self._request(MENU)
         if len(data) != 32:
@@ -325,9 +393,10 @@ class DebugBridgeClient:
         if not text:
             raise ValueError("module target is required")
         listing = self.modules()
+        wanted = _canonical_wlm_name(text)
         matches = [
             entry for entry in listing["modules"]
-            if entry["file"].lower() in (text.lower(), f"{text.lower()}.wlm")
+            if _canonical_wlm_name(entry["file"]) == wanted
         ]
         if not matches:
             raise ValueError(f"module {text!r} is not loaded")
@@ -927,13 +996,330 @@ def _run_monitor(args, *, output=None, sleep_fn=None, transport_factory=None):
                 pass
 
 
+DASHBOARD_SHORTCUTS = {
+    "w": "up", "a": "left", "s": "down", "d": "right",
+    "o": "ok", "\r": "ok", "\n": "ok", "enter": "ok",
+    "m": "menu", "b": "back", "\x08": "back", "\x7f": "back",
+    "up": "up", "down": "down", "left": "left", "right": "right",
+}
+DASHBOARD_COLORS = {
+    "OK": 32, "HOLD": 33, "FAIL": 31, "WAIT": 36,
+    "MISS": 90, "ERR": 31, "DOWN": 31,
+}
+
+
+def _safe_dashboard_text(text, limit=96):
+    cleaned = []
+    for char in str(text):
+        code = ord(char)
+        if char in "\r\n\t":
+            cleaned.append({" ": " ", "\r": "\\r", "\n": "\\n", "\t": "\\t"}[char])
+        elif char.isprintable():
+            cleaned.append(char)
+        else:
+            cleaned.append(f"\\x{code:02x}" if code < 256 else f"\\u{code:04x}")
+    rendered = "".join(cleaned)
+    return rendered if len(rendered) <= limit else rendered[:limit - 1] + "…"
+
+
+def _render_dashboard(snapshot, color, *, error=None, last_action=None, frame=1):
+    lines = ["Z6III C2.01 DEBUG DASHBOARD"]
+    if snapshot is None:
+        connection = "DISCONNECTED"
+        detail = error or "waiting for camera"
+        head = f"{connection} | {detail}"
+        if color:
+            connection_text = _ansi(connection, 31)
+            head = f"{connection_text} | {_safe_dashboard_text(detail)}"
+        lines.append(f"frame {frame} | {head}")
+        status = None
+        tiles = [{"name": name, "state": "DOWN"} for name in WLM_IDS]
+        logs = []
+        dropped = 0
+    else:
+        status = snapshot["status"]
+        model = snapshot.get("model") or "Z6III"
+        firmware = snapshot.get("firmware") or "unknown firmware"
+        connection = "CONNECTED"
+        if color:
+            connection = _ansi(connection, 32)
+        lines.append(
+            f"frame {frame} | {connection} | model={_safe_dashboard_text(model, 32)} "
+            f"| firmware={_safe_dashboard_text(firmware, 32)}")
+        yesno = lambda value: "yes" if value else "no"
+        lines.append(
+            f"gate: enabled={yesno(status['enabled'])} attached={yesno(status['attached'])} "
+            f"writes={yesno(status['write_enabled'])} preimage={yesno(status['preimage_ok'])} "
+            f"modules={status['modules']['active']}/{status['modules']['total']} "
+            f"logs={status['logs']['cached']} dropped={status['logs']['dropped']}")
+        if snapshot.get("health_error"):
+            lines.append("health: " + _safe_dashboard_text(snapshot["health_error"], 96))
+        tiles = snapshot["wlm"]
+        logs = snapshot["logs"]
+        dropped = snapshot["log_dropped"]
+    lines.append("WLM HEALTH (15)")
+    for row in range(0, len(WLM_IDS), 5):
+        cells = []
+        for tile in tiles[row:row + 5]:
+            state = tile["state"]
+            cell = f"[{state.center(4)}] {tile['name']:<16}"
+            if color:
+                cell = _ansi(cell, DASHBOARD_COLORS.get(state, 37))
+            cells.append(cell)
+        lines.append("  ".join(cells))
+    lines.append(
+        "KEYS: w=up a=left s=down d=right o/Enter=ok m=menu "
+        "b/Backspace=back r=refresh q=quit")
+    if last_action:
+        lines.append("last action: " + _safe_dashboard_text(last_action, 120))
+    if snapshot is None:
+        lines.append("RECENT LOGS (unavailable while disconnected)")
+    else:
+        lines.append(f"RECENT LOGS (showing {len(logs)}, dropped={dropped})")
+        if not logs:
+            lines.append("  (no cached logs)")
+        for record in logs:
+            lines.append(
+                f"  #{record['sequence']:04d} t={record['time_ms']}ms "
+                f"L{record['level']} {_safe_dashboard_text(record['text'], 88)}")
+    return "\n".join(lines)
+
+
+def _dispatch_dashboard_action(bridge, token):
+    if token is None:
+        return None
+    text = token.lower() if isinstance(token, str) else token
+    if text == "q":
+        return {"action": "quit", "ok": True}
+    if text == "r":
+        return {"action": "refresh", "ok": True}
+    code = DASHBOARD_SHORTCUTS.get(text)
+    if code is None:
+        return None
+    if bridge is None:
+        return {"action": "key", "key": code, "ok": False, "error": "disconnected"}
+    try:
+        acknowledgement = bridge.key(code)
+        return {"action": "key", "key": code, "ok": True,
+                "mask": acknowledgement["mask"]}
+    except Exception as error:
+        return {"action": "key", "key": code, "ok": False,
+                "error": f"{type(error).__name__}: {error}"}
+
+
+class _TerminalKeyReader:
+    def __init__(self, stream=None):
+        self.stream = stream or sys.stdin
+        self._msvcrt = None
+        self._select = None
+        self._termios = None
+        self._fd = None
+        self._saved = None
+        if not getattr(self.stream, "isatty", lambda: False)():
+            return
+        if os.name == "nt":
+            try:
+                import msvcrt
+                self._msvcrt = msvcrt
+            except Exception:
+                return
+        else:
+            try:
+                import select
+                import termios
+                import tty
+                self._select = select
+                self._termios = termios
+                self._fd = self.stream.fileno()
+                self._saved = termios.tcgetattr(self._fd)
+                tty.setcbreak(self._fd)
+            except Exception:
+                self._saved = None
+
+    def read(self):
+        if self._msvcrt is not None:
+            if not self._msvcrt.kbhit():
+                return None
+            char = self._msvcrt.getwch()
+            if char in ("\x00", "\xe0"):
+                second = self._msvcrt.getwch()
+                return {"H": "up", "P": "down", "K": "left", "M": "right"}.get(second)
+            return char
+        if self._select is None or self._saved is None:
+            return None
+        ready, _, _ = self._select.select([self.stream], [], [], 0)
+        if not ready:
+            return None
+        char = self.stream.read(1)
+        if char == "\x1b":
+            sequence = char
+            for _ in range(2):
+                ready, _, _ = self._select.select([self.stream], [], [], 0.01)
+                if not ready:
+                    break
+                sequence += self.stream.read(1)
+            return {"\x1b[A": "up", "\x1b[B": "down",
+                    "\x1b[C": "right", "\x1b[D": "left"}.get(sequence)
+        return char
+
+    def close(self):
+        if self._termios is not None and self._saved is not None:
+            try:
+                self._termios.tcsetattr(
+                    self._fd, self._termios.TCSADRAIN, self._saved)
+            except Exception:
+                pass
+            self._saved = None
+
+
+def _run_dashboard(args, *, output=None, sleep_fn=None, transport_factory=None,
+                   key_reader=None):
+    output = output or sys.stdout
+    sleep_fn = sleep_fn or time.sleep
+    transport_factory = transport_factory or _open_transport
+    color = _color_enabled(args.color, output)
+    reader = None if args.once else (key_reader if key_reader is not None
+                                    else _TerminalKeyReader())
+    live_screen = bool(getattr(output, "isatty", lambda: False)()) and not args.once
+    context = None
+    bridge = None
+
+    def close_connection():
+        nonlocal context, bridge
+        if context is not None:
+            old = context
+            context = None
+            try:
+                old.__exit__(None, None, None)
+            except Exception:
+                pass
+        bridge = None
+
+    def connect_now():
+        nonlocal context, bridge
+        candidate_context = transport_factory(args)
+        try:
+            transport = candidate_context.__enter__()
+            client = Client(transport, timeout=min(30.0, max(3.0, args.timeout)))
+            candidate = DebugBridgeClient(client)
+            hello = candidate.hello()
+        except BaseException:
+            try:
+                candidate_context.__exit__(*sys.exc_info())
+            except Exception:
+                pass
+            raise
+        context = candidate_context
+        bridge = candidate
+        return hello
+
+    if args.once:
+        try:
+            hello = connect_now()
+            snapshot = bridge.dashboard_snapshot(
+                model=hello.get("model"), firmware=hello.get("firmware"),
+                log_lines=args.log_lines)
+            output.write(_render_dashboard(snapshot, color, frame=1) + "\n")
+            output.flush()
+            return 0
+        except Exception as error:
+            output.write(_render_dashboard(
+                None, color, error=f"{type(error).__name__}: {error}", frame=1) + "\n")
+            output.flush()
+            return 2
+        finally:
+            close_connection()
+
+    frame = 0
+    cycles = 0
+    last_action = None
+    last_error = None
+    hello = {}
+    try:
+        if live_screen:
+            output.write("\x1b[?1049h\x1b[?25l")
+            output.flush()
+        while args.cycles == 0 or cycles < args.cycles:
+            if bridge is None:
+                try:
+                    hello = connect_now()
+                    last_error = None
+                except KeyboardInterrupt:
+                    raise
+                except Exception as error:
+                    frame += 1
+                    last_error = f"{type(error).__name__}: {error}"
+                    prefix = "\x1b[2J\x1b[H" if live_screen else ""
+                    output.write(prefix + _render_dashboard(
+                        None, color, error=last_error, last_action=last_action,
+                        frame=frame) + "\n")
+                    output.flush()
+                    token = reader.read() if reader else None
+                    action = _dispatch_dashboard_action(None, token)
+                    if action and action["action"] == "quit":
+                        return 0
+                    if args.reconnect_delay:
+                        sleep_fn(args.reconnect_delay)
+                    continue
+            try:
+                snapshot = bridge.dashboard_snapshot(
+                    model=hello.get("model"), firmware=hello.get("firmware"),
+                    log_lines=args.log_lines)
+                frame += 1
+                cycles += 1
+                prefix = "\x1b[2J\x1b[H" if live_screen else ("\n" if frame > 1 else "")
+                output.write(prefix + _render_dashboard(
+                    snapshot, color, last_action=last_action, frame=frame) + "\n")
+                output.flush()
+            except KeyboardInterrupt:
+                raise
+            except Exception as error:
+                close_connection()
+                frame += 1
+                last_error = f"{type(error).__name__}: {error}"
+                prefix = "\x1b[2J\x1b[H" if live_screen else ("\n" if frame > 1 else "")
+                output.write(prefix + _render_dashboard(
+                    None, color, error=last_error, last_action=last_action,
+                    frame=frame) + "\n")
+                output.flush()
+                if args.reconnect_delay:
+                    sleep_fn(args.reconnect_delay)
+                continue
+            token = reader.read() if reader else None
+            action = _dispatch_dashboard_action(bridge, token)
+            if action:
+                if action["action"] == "quit":
+                    return 0
+                if action["action"] == "key":
+                    if action["ok"]:
+                        last_action = f"key {action['key']} injected ({action['mask']})"
+                    else:
+                        last_action = f"key {action['key']} failed: {action['error']}"
+                elif action["action"] == "refresh":
+                    last_action = "refresh requested"
+            if args.cycles and cycles >= args.cycles:
+                break
+            if args.interval and action is None:
+                sleep_fn(args.interval)
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if reader is not None:
+            reader.close()
+        if live_screen:
+            output.write("\x1b[?25h\x1b[?1049l")
+            output.flush()
+        close_connection()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=sorted(FORBIDDEN_COMMANDS | {
         "status", "registers", "read", "modules", "logs", "menu", "trigger",
         "key", "toggle", "run-test", "config-get", "config-set",
         "probe-read", "probe-write", "pipeline", "diagnose", "watch",
-        "tail-log"}))
+        "tail-log", "dashboard"}))
     parser.add_argument("--address", type=lambda value: int(value, 0))
     parser.add_argument("--length", type=lambda value: int(value, 0), default=256)
     parser.add_argument("--output", type=Path)
@@ -966,6 +1352,10 @@ def main(argv=None):
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
                         help="ANSI change highlighting for watch/tail-log")
     parser.add_argument("--jsonl", help="exclusive new JSONL stream file, or - for stdout")
+    parser.add_argument("--once", action="store_true",
+                        help="dashboard: print one static snapshot and exit")
+    parser.add_argument("--log-lines", type=int, default=6,
+                        help="dashboard: number of recent log records to show")
     parser.add_argument("--serial")
     parser.add_argument("--device-index", type=int)
     parser.add_argument("--detach-kernel-driver", action="store_true")
@@ -1067,17 +1457,20 @@ def main(argv=None):
         if args.report is not None:
             parser.error("--report is only valid with pipeline")
     is_monitor = args.command in ("watch", "tail-log")
-    if is_monitor:
+    is_dashboard = args.command == "dashboard"
+    if is_monitor or is_dashboard:
         if not 0.0 <= args.interval <= 3600.0:
             parser.error("--interval must be 0..3600 seconds")
         if not 0 <= args.cycles <= 1_000_000_000:
             parser.error("--cycles must be 0..1000000000")
         if not 0.0 <= args.reconnect_delay <= 60.0:
             parser.error("--reconnect-delay must be 0..60 seconds")
-        if args.jsonl and args.jsonl != "-":
+        if is_monitor and args.jsonl and args.jsonl != "-":
             stream_path = Path(args.jsonl)
             if stream_path.exists() or stream_path.is_symlink():
                 parser.error("--jsonl must not already exist")
+        if is_dashboard and args.jsonl is not None:
+            parser.error("--jsonl is only valid with watch or tail-log")
     else:
         for value, default, option in (
                 (args.interval, 1.0, "--interval"),
@@ -1085,9 +1478,17 @@ def main(argv=None):
                 (args.reconnect_delay, 1.0, "--reconnect-delay"),
                 (args.color, "auto", "--color")):
             if value != default:
-                parser.error(f"{option} is only valid with watch or tail-log")
+                parser.error(f"{option} is only valid with watch, tail-log or dashboard")
         if args.jsonl is not None:
             parser.error("--jsonl is only valid with watch or tail-log")
+    if is_dashboard:
+        if not 1 <= args.log_lines <= 16:
+            parser.error("--log-lines must be 1..16")
+    else:
+        if args.once:
+            parser.error("--once is only valid with dashboard")
+        if args.log_lines != 6:
+            parser.error("--log-lines is only valid with dashboard")
     if not 0 < args.timeout <= 300:
         parser.error("--timeout must be 0..300 seconds")
 
@@ -1117,6 +1518,8 @@ def main(argv=None):
 
     if is_monitor:
         return _run_monitor(args)
+    if is_dashboard:
+        return _run_dashboard(args)
 
     exit_code = 0
     try:

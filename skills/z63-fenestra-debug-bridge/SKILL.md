@@ -26,6 +26,7 @@ description: Operate the Z6III C2.01 controlled debug bridge CLI with JSON outpu
    .\scripts\z63_debug_cli.ps1 pipeline --keys menu,right,ok,back --module cfgmenu --json
    .\scripts\z63_debug_cli.ps1 watch --cycles 5 --jsonl -
    .\scripts\z63_debug_cli.ps1 tail-log --after 0 --cycles 1 --jsonl -
+   .\scripts\z63_debug_cli.ps1 dashboard --once --color never
    ```
 
 3. 只在允许范围操作：DDR 只读、256 B debug scratch、白名单按键/健康测试、

@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -237,9 +238,34 @@ def monitor_args(command, **overrides):
         "command": command, "color": "never", "jsonl": None, "after": 0,
         "timeout": 5.0, "cycles": 1, "interval": 0, "reconnect_delay": 0,
         "serial": None, "device_index": None, "detach_kernel_driver": False,
+        "once": False, "log_lines": 6,
     }
     values.update(overrides)
     return Namespace(**values)
+
+
+def dashboard_server():
+    server = BridgeServer()
+    loaded = [name for name in cli.WLM_IDS if name != "raw_quality"]
+    server.modules = []
+    for index, name in enumerate(loaded):
+        server.modules.append({
+            "name": name[:15].encode(),
+            "digest": hashlib.sha256(("digest-" + name).encode()).digest(),
+            "phase": 1, "entered": 1, "ui_puts": index, "bytes": 2000 + index,
+        })
+    server.enabled_modules = [1] * len(server.modules)
+    index = {name: at for at, name in enumerate(loaded)}
+    server.failing_modules = {index["debug_bridge"]}
+    server.enabled_modules[index["cfgmenu"]] = 0
+    server.log_records = [
+        {"sequence": seq, "time": seq * 10, "level": seq % 4,
+         "text": f"record-{seq}".encode()}
+        for seq in range(1, 11)
+    ]
+    server.log_records[-1]["text"] = b"line1\n\x1b[31mline2"
+    server.log_dropped = 0
+    return server
 
 
 class DebugStreamTests(unittest.TestCase):
@@ -455,6 +481,95 @@ class DebugStreamTests(unittest.TestCase):
         self.assertFalse(refusal["flash_write"])
         self.assertFalse(refusal["nor_write"])
         self.assertFalse(refusal["nand_erase"])
+
+    def test_dashboard_once_snapshot_grid_logs_and_redaction(self):
+        server = dashboard_server()
+        output = io.StringIO()
+        with mock.patch.object(
+                cli, "_open_transport",
+                return_value=contextlib.nullcontext(server)):
+            with contextlib.redirect_stdout(output):
+                code = cli.main([
+                    "dashboard", "--once", "--color", "never", "--log-lines", "3",
+                ])
+        self.assertEqual(code, 0)
+        text = output.getvalue()
+        self.assertIn("CONNECTED", text)
+        self.assertIn("WLM HEALTH (15)", text)
+        for name in cli.WLM_IDS:
+            self.assertEqual(text.count(name), 1, name)
+        self.assertIn("[ OK ]", text)
+        self.assertIn("[HOLD] cfgmenu", text)
+        self.assertIn("[FAIL] debug_bridge", text)
+        self.assertIn("[MISS] raw_quality", text)
+        self.assertIn("#0008", text)
+        self.assertIn("#0010", text)
+        self.assertNotIn("#0001", text)
+        self.assertIn("line1\\n\\x1b[31mline2", text)
+        self.assertNotIn("\x1b[31m", text)
+        self.assertNotIn(str(int("123456789", 16)), text)
+        self.assertNotIn(hashlib.sha256(b"digest-cfgmenu").hexdigest(), text)
+
+    def test_dashboard_disconnected_once_shows_all_15_down_tiles(self):
+        output = io.StringIO()
+        with mock.patch.object(
+                cli, "_open_transport", side_effect=RuntimeError("offline test")):
+            with contextlib.redirect_stdout(output):
+                code = cli.main(["dashboard", "--once", "--color", "never"])
+        self.assertEqual(code, 2)
+        text = output.getvalue()
+        self.assertIn("DISCONNECTED", text)
+        self.assertIn("offline test", text)
+        self.assertEqual(text.count("[DOWN]"), 15)
+        for name in cli.WLM_IDS:
+            self.assertIn(name, text)
+
+    def test_dashboard_quick_key_whitelist_and_controls(self):
+        for token, expected in (
+                ("w", "up"), ("a", "left"), ("s", "down"), ("d", "right"),
+                ("o", "ok"), ("enter", "ok"), ("m", "menu"), ("b", "back"),
+                ("\x08", "back"), ("up", "up"), ("down", "down"),
+                ("left", "left"), ("right", "right")):
+            action = cli._dispatch_dashboard_action(self.bridge, token)
+            self.assertEqual((action["action"], action["key"], action["ok"]),
+                             ("key", expected, True))
+            self.assertEqual(action["mask"], f"0x{cli.KEY_MASKS[expected]:08x}")
+        self.assertEqual(cli._dispatch_dashboard_action(self.bridge, "q")["action"], "quit")
+        self.assertEqual(cli._dispatch_dashboard_action(self.bridge, "r")["action"], "refresh")
+        self.assertIsNone(cli._dispatch_dashboard_action(self.bridge, "x"))
+        disconnected = cli._dispatch_dashboard_action(None, "w")
+        self.assertFalse(disconnected["ok"])
+        self.assertEqual(disconnected["error"], "disconnected")
+
+    def test_dashboard_interactive_shortcut_refreshes_and_q_closes(self):
+        server = dashboard_server()
+        context = TrackingContext(server)
+
+        class Reader:
+            def __init__(self):
+                self.tokens = iter(("w", "q"))
+                self.closed = False
+
+            def read(self):
+                return next(self.tokens, None)
+
+            def close(self):
+                self.closed = True
+
+        reader = Reader()
+        output = io.StringIO()
+        code = cli._run_dashboard(
+            monitor_args("dashboard", cycles=2, color="always", interval=0),
+            output=output, sleep_fn=lambda _seconds: None,
+            transport_factory=lambda _args: context, key_reader=reader,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(reader.closed)
+        self.assertEqual(context.exits, 1)
+        text = output.getvalue()
+        self.assertIn("\x1b[32m", text)
+        self.assertIn("last action: key up injected", text)
+        self.assertEqual(text.count("Z6III C2.01 DEBUG DASHBOARD"), 2)
 
 
 if __name__ == "__main__":

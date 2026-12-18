@@ -86,6 +86,8 @@ WPD 接口并报告后端/选择/提示，不打开相机。
   --color auto --jsonl build\watch.jsonl
 .\scripts\z63_debug_cli.ps1 tail-log --after 0 --interval 0.5 `
   --reconnect-delay 2 --jsonl -
+.\scripts\z63_debug_cli.ps1 dashboard --once --color never --log-lines 6
+.\scripts\z63_debug_cli.ps1 dashboard --interval 1 --reconnect-delay 2 --color auto
 ```
 
 Linux/macOS：
@@ -179,6 +181,15 @@ scripts/z63_debug_cli.sh status --json
 Flash/NOR/NAND/NVM/firmware/arbitrary-write false 标志；连接断开会自动重连，
 `--cycles N` 用于脚本化有限采样，Ctrl+C 输出 `stopped/interrupted` 并以 130
 退出。`watch` 仅读取状态/模块/菜单快照，`tail-log` 仅续读日志 cursor。
+
+`dashboard` 是零第三方依赖的终端看板（仅 Python 标准库：Windows 用
+`msvcrt`，POSIX 用 `termios`/`select`）。每帧显示连接/门禁状态、15 个
+canonical WLM 的 5×3 健康格（`OK`/`HOLD`/`FAIL`/`WAIT`/`MISS`，断线时
+为 `DOWN`）、最近日志和最后动作。`--once` 输出静态帧且退出 0/2；实时模式
+进入备用屏并按 `--interval` 重绘，断线自动重连。快捷键为
+`w/a/s/d` 方向、`o`/Enter=OK、`m`=菜单、`b`/Backspace=返回、`r`=刷新、
+`q`=退出；POSIX 终端也接受方向键转义序列。看板不显示会话 token、模块
+摘要或 WPD 枚举路径，并转义不可打印日志字符，避免终端控制序列注入。
 
 ## 构建与验证
 
