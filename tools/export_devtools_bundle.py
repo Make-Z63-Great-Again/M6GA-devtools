@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Export the sanitized C2.01 devtools bundle and verify it in isolation."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+FILES = (
+    ".github/workflows/devtools-sanitized-ci.yml",
+    "docs/fenestra-dev/ARCHITECTURE.md",
+    "docs/fenestra-dev/C201-ADDRESS-TABLE.md",
+    "docs/fenestra-dev/PLUGIN-GUIDE.md",
+    "docs/fenestra-dev/DEVTOOLS.md",
+    "docs/fenestra-dev/DEVTOOLS-PROVENANCE.md",
+    "docs/z63-debug-bridge.md",
+    "host/platform_profiles.py",
+    "host/ptp_client.py",
+    "host/ptp_contract.py",
+    "host/ptp_identity.py",
+    "host/ptp_pipe_protocol.py",
+    "host/ptp_process.py",
+    "host/ptp_transport.py",
+    "host/ptp_usb.py",
+    "host/ptp_wpd.py",
+    "host/z63_debug_cli.py",
+    "host/z63_debug_preimages.py",
+    "host/z63_item51_preimages.py",
+    "host/z63_ptp_profile.py",
+    "scripts/z63_debug_cli.ps1",
+    "scripts/z63_debug_cli.sh",
+    "skills/z63-fenestra-debug-bridge/SKILL.md",
+    "skills/z63-fenestra-dev/SKILL.md",
+    "skills/z63-fenestra-font-zh/SKILL.md",
+    "skills/z63-fenestra-native-menu/SKILL.md",
+    "tests/fixtures/glyph_manifest.json",
+    "tests/fixtures/ui.json",
+    "tests/fixtures/ui_with_findings.json",
+    "tests/test_fenestra_new_wlm.py",
+    "tests/test_fenestra_ui_lint.py",
+    "tests/test_hif_reader.py",
+    "tests/test_public_devtools.py",
+    "tests/test_stock_zh_glyph_guard.py",
+    "tests/test_w2_memory_map_audit.py",
+    "tests/test_w5_zh.py",
+    "tools/check_public_sanitization.py",
+    "tools/export_devtools_bundle.py",
+    "tools/fenestra_new_wlm.py",
+    "tools/fenestra_ui_lint.py",
+    "tools/hif_reader.py",
+    "tools/stock_zh_glyph_guard.py",
+    "tools/verify_c201_ptp_preimages.py",
+    "tools/w2_memory_map_audit.py",
+    "tools/zh_font_bench.py",
+    "tools/zh_layout_stress.py",
+)
+
+README = """# Z6III C2.01 Fenestra DevTools Export
+
+This directory is a self-contained, sanitized devtools bundle aligned with the
+public `Z63-Ultra/fenestra-devtools` layout.
+
+## Contents
+
+- `docs/fenestra-dev/`: C2.01 architecture, address/preimage rules, plugin and
+  devtools guides, including stage-6 `[0x41800000, 0x451f8fff]`, `flags=0x3`,
+  native-menu bit 9 and MiSans coverage rules.
+- `docs/z63-debug-bridge.md`: controlled debug bridge manual and `--json`
+  examples.
+- `host/`: read-only PTP client, controlled debug CLI and C2.01 preimage
+  profiles.
+- `scripts/`: sanitized PowerShell and shell wrappers for the debug CLI.
+- `skills/`: four reusable Agent `SKILL.md` workflows.
+- `tools/`: offline HIF/UI/memory-map/preimage checks.
+- `tools/fenestra_new_wlm.py`: zero-dependency WLM scaffold generator.
+- `tools/export_devtools_bundle.py`: re-export this sanitized bundle into a new
+  temporary directory and verify it again.
+- `.github/workflows/devtools-sanitized-ci.yml`: sanitized CI template for
+  py_compile, devtools tests and bundle export verification.
+- `tests/`: self-contained unit tests; no device or original input is needed.
+
+## Verify
+
+```sh
+python -B tools/check_public_sanitization.py
+python -B -m unittest discover -s tests -p "test_*.py" -v
+```
+
+## Controlled CLI
+
+```powershell
+.\\scripts\\z63_debug_cli.ps1 status --json
+```
+
+The wrapper never grants arbitrary memory writes or Flash/NOR/NAND writes.
+"""
+
+
+def verify_bundle(bundle: Path):
+    audit = subprocess.run(
+        [sys.executable, "-B", "tools/check_public_sanitization.py"],
+        cwd=bundle,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if audit.returncode != 0:
+        raise RuntimeError("sanitization audit failed:\n" + audit.stdout + audit.stderr)
+    tests = subprocess.run(
+        [sys.executable, "-B", "-m", "unittest", "discover",
+         "-s", "tests", "-p", "test_*.py", "-v"],
+        cwd=bundle,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if tests.returncode != 0:
+        raise RuntimeError("bundle tests failed:\n" + tests.stdout + tests.stderr)
+    return audit.stdout.strip(), tests.stderr.strip()
+
+
+def export_bundle(destination: Path | None = None) -> Path:
+    for relative in FILES:
+        source = ROOT / relative
+        if not source.is_file():
+            raise FileNotFoundError(f"missing export source: {relative}")
+    if destination is None:
+        destination = Path(tempfile.mkdtemp(prefix="z63-devtools-export-"))
+    else:
+        destination = destination.resolve()
+        if destination.exists():
+            if not destination.is_dir() or any(destination.iterdir()):
+                raise ValueError(f"output must be a new or empty directory: {destination}")
+        else:
+            destination.mkdir(parents=True)
+    for relative in FILES:
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / relative, target)
+    (destination / "README.md").write_text(README, encoding="utf-8")
+    verify_bundle(destination)
+    return destination
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path,
+                        help="new/empty output directory; default uses a unique temp directory")
+    args = parser.parse_args(argv)
+    try:
+        bundle = export_bundle(args.output)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"export_devtools_bundle: {error}", file=sys.stderr)
+        return 1
+    print(f"exported {len(FILES)} files to {bundle}")
+    print("sanitization audit passed")
+    print("bundle unit tests passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

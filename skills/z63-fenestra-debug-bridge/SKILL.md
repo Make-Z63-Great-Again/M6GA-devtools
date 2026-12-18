@@ -1,0 +1,40 @@
+---
+name: z63-fenestra-debug-bridge
+description: Operate the Z6III C2.01 controlled debug bridge CLI with JSON output, request-id replay safety, and an absolute no-Flash-write boundary.
+---
+
+# Z63 Fenestra Debug Bridge
+
+先读 [debug bridge 指南](../../docs/z63-debug-bridge.md) 与
+[DevTools 索引](../../docs/fenestra-dev/DEVTOOLS.md)。
+
+## 使用顺序
+
+1. 确认相机菜单已显式启用 `USB debug`；默认状态为 disabled。不要改卡文件
+   或刷机来启用，不在本次任务中启动 QEMU。
+2. 使用脱敏包装脚本，始终带 `--json` 便于审计：
+
+   ```powershell
+   .\scripts\z63_debug_cli.ps1 status --json
+   .\scripts\z63_debug_cli.ps1 modules --json
+   .\scripts\z63_debug_cli.ps1 logs --all --json
+   .\scripts\z63_debug_cli.ps1 read --address 0xa00000000 --length 256 --json
+   .\scripts\z63_debug_cli.ps1 key --code ok --json
+   .\scripts\z63_debug_cli.ps1 config-get --key 0 --json
+   .\scripts\z63_debug_cli.ps1 probe-write --offset 0 --hex aabbccdd --json
+   ```
+
+3. 只在允许范围操作：DDR 只读、256 B debug scratch、白名单按键/健康测试、
+   已加载 WLM 的运行时暂停/恢复、`GATE.CFG` 卡文件读写回读。
+4. 保持同一错误重试的 `request_id` 幂等；同号不同内容应得到 `integrity`，
+   不要绕过协议直接重放副作用。
+
+## 绝对红线
+
+- 严禁 `flash-write`、`flash-erase`、`nor-write`、`nor-erase`、
+  `nand-write`、`nand-erase`、`write-memory`；CLI 拒绝时退出码为 2，协议
+  也必须返回 `denied`。不要用 `probe-write` 或其他工具绕过。
+- 不写卡、不刷机、不写内部 NVM、不执行任意地址或任意函数。
+- 分享输出前移除设备序列号、本机路径和私有输入引用；不要把固件或字体二进制
+  写进文档、日志或提交。
+- 报告必须区分宿主/离线通过、QEMU 和真机；未测项写“未测”。

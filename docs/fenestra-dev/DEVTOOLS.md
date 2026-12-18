@@ -1,0 +1,141 @@
+# Z6III C2.01 DevTools 索引
+
+本目录与公开的 `Z63-Ultra/fenestra-devtools` 保持同一套使用习惯，并补入
+C2.01 阶段 6、原生菜单、MiSans 与受控 debug bridge 的最新约束。
+
+## 入口
+
+| 入口 | 用途 |
+| --- | --- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Loader/Core/Port/WLM 分层、阶段 6 与前像规则 |
+| [C201-ADDRESS-TABLE.md](C201-ADDRESS-TABLE.md) | C2.01 已核验地址、bit-9 坑位 |
+| [PLUGIN-GUIDE.md](PLUGIN-GUIDE.md) | `.wlm`、原生菜单、MiSans、构建与验证流程 |
+| [debug bridge 指南](../z63-debug-bridge.md) | 受控 USB/PTP 协议、CLI 与 `--json` 样例 |
+| `skills/z63-fenestra-dev/SKILL.md` | 通用开发者 Agent 入口 |
+| `skills/z63-fenestra-native-menu/SKILL.md` | 原生菜单注入与 bit-9 规避 |
+| `skills/z63-fenestra-font-zh/SKILL.md` | MiSans 覆盖检查与 stock 回退 |
+| `skills/z63-fenestra-debug-bridge/SKILL.md` | debug bridge 操作与安全红线 |
+
+## 离线工具
+
+| 工具 | 说明 |
+| --- | --- |
+| `tools/hif_reader.py` | 解析 HIF v1.0.2 writer subset，输出有效字形覆盖 JSON |
+| `tools/stock_zh_glyph_guard.py` | 对照 stock/MiSans 覆盖清单检查标签并可选生成回退头 |
+| `tools/fenestra_new_wlm.py` | 零外部依赖生成标准 WLM 脚手架、manifest、前像占位和宿主测试 |
+| `tools/fenestra_ui_lint.py` | 检查 UI 文本、宽度预算、编码和字形覆盖 |
+| `tools/w2_memory_map_audit.py` | 静态检查内存区间边界、对齐和重叠 |
+| `tools/zh_font_bench.py`, `tools/zh_layout_stress.py` | 字库查询和版式压力测试 |
+
+这些工具只读本地合成输入，不连接相机，不加载原厂原像，也不写卡。
+
+## 快速命令
+
+```powershell
+python -B -m unittest tests.test_hif_reader tests.test_stock_zh_glyph_guard `
+  tests.test_w5_zh tests.test_fenestra_ui_lint tests.test_w2_memory_map_audit -v
+python -B -m unittest tests.test_z63_item51 tests.test_z63_debug_bridge `
+  tests.test_z63_fenestra_gate -v
+```
+
+## 一键导出独立包
+
+```powershell
+python -B tools\export_devtools_bundle.py
+```
+
+默认在系统临时目录创建独立导出目录，复制公开结构、4 个 Skill、C2.01 文档、
+CLI 包装、检查工具与测试，并在该目录重新执行全量单测和脱敏审计；也可用
+`--output <输出目录>` 指定一个空目录。脚本不会写入仓库构建目录，导出完成后
+保留临时路径供审阅。
+
+## WLM 脚手架
+
+`tools/fenestra_new_wlm.py` 只依赖 Python 标准库，`--category` 必须是
+`extension_gate` 目录里的 feature ID。生成器自动写入一致的
+`feature_id`/provider 绑定、MiSans UI 文本校验和 fail-closed 前像占位：
+
+```powershell
+python -B tools\fenestra_new_wlm.py demo_nraw `
+  --category nraw_tier --menu-text "N-RAW 画质" `
+  --output-dir build\demo_nraw
+```
+
+如需在实际应用中发布中文，再追加 `--glyph-manifest <coverage-json>`；
+生成器会校验菜单文本及固定 UI 文案是否都在 `fenestra-hif-coverage/v1`
+清单中。生成目录包含 `<id>.c`、`<id>.h`、`<id>.manifest.json`、
+`<id>.preimages.json` 和 `tests/test_<id>.py`。
+
+公开仓的 CI 模板为 `.github/workflows/devtools-sanitized-ci.yml`，自动执行
+脱敏扫描、Python 语法编译、单元测试与独立导出包校验。
+
+字体覆盖示例：
+
+```powershell
+python -B tools\hif_reader.py <FONT_INPUT> > build\misans-coverage.json
+python -B tools\stock_zh_glyph_guard.py `
+  --labels <LABELS_JSON> --stock <STOCK_COVERAGE_JSON> `
+  --misans <MISANS_COVERAGE_JSON>
+```
+
+## 受控 CLI 与 `--json`
+
+统一入口：
+
+```powershell
+.\scripts\z63_debug_cli.ps1 status --json
+.\scripts\z63_debug_cli.ps1 config-get --key 0 --json
+.\scripts\z63_debug_cli.ps1 flash-write --json
+```
+
+Linux/macOS shell 入口为 `scripts/z63_debug_cli.sh`。包装脚本只定位仓库根
+并调用 `host/z63_debug_cli.py --json`，不包含机器绝对路径。
+
+`status --json` 的代表性输出（设备身份字段可省略）：
+
+```json
+{
+  "command": "status",
+  "read_only": false,
+  "command_is_read_only": true,
+  "flash_write": false,
+  "nvm_write": false,
+  "firmware_write": false,
+  "nor_write": false,
+  "nor_erase": false,
+  "nand_write": false,
+  "nand_erase": false,
+  "arbitrary_memory_write": false,
+  "payload_limit": 1024,
+  "result": {
+    "protocol": 2,
+    "read_only": false,
+    "write_enabled": true,
+    "scope": "controlled_ram_and_gate_cfg_only",
+    "persistent_config": "A:\\FENESTRA\\GATE.CFG",
+    "modules": {"total": 15, "active": 14},
+    "preimage_ok": true
+  }
+}
+```
+
+写入 Flash 的请求在主机侧直接拒绝（退出码 2），不会打开 USB/PTP：
+
+```json
+{
+  "command": "flash-write",
+  "accepted": false,
+  "reason": "Flash/NOR/NAND write and erase operations are prohibited; only controlled RAM and GATE.CFG state are available",
+  "flash_write": false,
+  "nvm_write": false,
+  "nor_write": false,
+  "nor_erase": false,
+  "nand_write": false,
+  "nand_erase": false,
+  "arbitrary_memory_write": false
+}
+```
+
+**红线：`flash-write`、`flash-erase`、`nor-write`、`nor-erase`、
+`nand-write`、`nand-erase`、`write-memory` 永远不是可用命令。** 即使直连
+线协议，`FLASH/NOR/NAND` 写擦除和任意内存写 opcode 也必须返回 `denied`。

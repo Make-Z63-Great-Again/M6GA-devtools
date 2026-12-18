@@ -3,10 +3,15 @@ from pathlib import Path
 import re
 import sys
 
+_HOST_DIR = str(Path(__file__).resolve().parent)
+if _HOST_DIR not in sys.path:
+    sys.path.insert(0, _HOST_DIR)
+from platform_profiles import PROFILES as _TARGET_PROFILES
+
 PROFILES = {
-    'zr-c110': (('ZR',), ('1.10', 'V1.10')),
-    'z9-c532': (('Z 9', 'Z9'), ('5.32', 'V5.32')),
-    'z63-c201': (('Z6_3',), ('2.02', 'C 2.01', 'V2.01')),
+    name: cfg['ptp_identity']
+    for name, cfg in _TARGET_PROFILES.items()
+    if 'ptp_identity' in cfg
 }
 
 

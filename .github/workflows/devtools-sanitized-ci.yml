@@ -1,0 +1,45 @@
+name: devtools-sanitized-ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Sanitization audit
+        run: python -B tools/check_public_sanitization.py
+      - name: Compile Python sources
+        run: |
+          python -B - <<'PY'
+          from pathlib import Path
+          import py_compile
+          paths = sorted(path for root in ("host", "tools", "tests")
+                         for path in Path(root).rglob("*.py"))
+          for path in paths:
+              py_compile.compile(str(path), doraise=True)
+          print(f"py_compile passed: {len(paths)} files")
+          PY
+      - name: Devtools unit tests
+        run: >-
+          python -B -m unittest
+          tests.test_public_devtools
+          tests.test_fenestra_new_wlm
+          tests.test_hif_reader
+          tests.test_stock_zh_glyph_guard
+          tests.test_w5_zh
+          tests.test_fenestra_ui_lint
+          tests.test_w2_memory_map_audit
+          -v
+      - name: Export and verify clean bundle
+        run: python -B tools/export_devtools_bundle.py

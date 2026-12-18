@@ -1,94 +1,119 @@
 # Z63 Fenestra 插件开发指南（C2.01）
 
-开发前先读 [ARCHITECTURE.md](ARCHITECTURE.md) 和 [C201-ADDRESS-TABLE.md](C201-ADDRESS-TABLE.md)。本指南的目标是交付可复现的 `.wlm` 包、原生菜单入口、默认中文交付和可审计的验证记录。
+先读 [ARCHITECTURE.md](ARCHITECTURE.md) 与
+[C201-ADDRESS-TABLE.md](C201-ADDRESS-TABLE.md)。目标是用可复现的离线流程
+产出 `.wlm`、Port 变更、中文菜单和可审计证据，不触碰真实卡或内部刷写路径。
 
-## 三条硬规则
+## 硬规则
 
-1. **Fenestra 菜单只做开关和管理。** 启用/禁用、状态、重置、Back 和模块管理可以放在 Fenestra 页面；具体拍摄/视频/画质参数挂到 Nikon 原生菜单的对应位置。当前 `src/platform/z63_c201/menu.c:145-151` 的 Open Gate/N-RAW 行是占位示例，不是把参数塞进 Fenestra 的理由。原生菜单扩展的可复用构造见 `include/fenestra_native_menu.h:37-52`、`src/native_menu.c:33-97` 和 `src/platform/z63_c201/menu.c:109-208`。
-2. **中文默认开启，但不要在仓库提交字体。** 交付约定使用 MiSans 生成的 `ZH_CN.HIF`，卡上路径是 `A:\FENESTRA\FONTS\ZH_CN.HIF`，通过 C2.01 fid=2 的字体表启用（`include/zh_font_loader.h:11-29`, `include/z63_assets.h:95-99`）。`include/z63_fw_addrs.h:12-14` 的 `Z63_UI_ZH` 默认值为 1。当前 Port 提供 `z63.c201.assets` 的 `FONT APPLY/RESTORE`（`src/platform/z63_c201/resources.c:578-593`），`adapters/fenestra/assets_module.c:116-133` 提供界面按钮；当前分支没有在启动阶段自动调用 APPLY 的代码，所以“默认开启”必须由你的组合启动逻辑/首启配置实现并验收，失败时回退 stock fid=2，不要卡住菜单。字体文件不在 `docs/z63-c201-assets.md:35` 的可提交资源内。
-3. **所有固件地址都必须先验前像。** 不从 `z63_c202` 复制地址，不从报告里只抄数字；按 [C201-ADDRESS-TABLE.md](C201-ADDRESS-TABLE.md) 要求核对完整 C2.01 EG SHA-256、窗口 SHA-256 或原字节。
+1. **Fenestra 页面只做管理。** 总开关、状态、重置、Back 和模块管理可以放
+   Fenestra；具体拍摄/视频/画质参数挂到 Nikon 原生菜单，不创建重复参数页。
+2. **所有地址先过前像门禁。** 不从 C2.02 复制；新增 hook/table/leaf 必须在
+   构建文件中固定地址、长度、原字节或窗口 SHA-256。
+3. **阶段 6 映射外不能假装可读。** 静态只读窗口是
+   `[0x41800000, 0x451f8fff]`；落在阶段 6 映射外的窗口只能在已有宿主
+   静态核验证据时标记 `flags=0x3`（`DEFERRED | HOST_VERIFIED`），否则
+   fail closed。`0x3` 不是绕过检查的开关。
+4. **中文默认可用但可回退。** 合法 MiSans 转成 `ZH_CN.HIF`；字体缺失或
+   校验失败时保留 stock 字体。字体文件不提交到源码仓库。
+5. **调试接口只做受控 RAM/卡配置操作。** 严禁 Flash/NOR/NAND 写入或擦除、
+   任意地址写内存、刷机、写卡和 `git push`。
 
 ## 1. 新建 `.wlm`
 
-从 `examples/hello/module.c` 开始；它展示 `fenestra_module_entry()`、`FxSdkClient`、PAGE/ACTION 和输入事件（`examples/hello/module.c:1-36`）。模块入口会被反复调用，禁止把状态放在栈上并在返回后保留指针；用静态状态、卡文件或显式分配，并按 `FX_BUSY`/`FX_EMPTY` 重试（`docs/module-development.md:19-43`）。
+从 `examples/hello/module.c` 的反复进入状态机开始。模块入口 `fenestra_module_entry()`
+不会只调用一次；状态必须放在静态存储、卡文件或显式分配，不能返回栈指针。
+网络/文件服务的 `FX_BUSY`、`FX_EMPTY` 和陈旧 revision 都要重试或拒绝。
 
-纯 EL0、使用命名服务的插件在当前树用 `--portable` 编译。`host/build_sdk_module.py:83` 的 `--target` 列表不包含 `z63-c201`，不要伪造 `z63-c202` 身份；目标锁定包需要先给 C2.01 注册 profile，或在独立构建流程中用 C2.01 SHA-256 `236bbd...` 作为 `module_identity`。可复用的 C2.01 provider 绑定在 `src/platform/z63_c201/sdk.c:173-196`，例如 `z63.video.controls`、`z63.nraw.tier`、`z63.c201.assets`、`z63.photo.color`、`z63.record.session`。
+纯 EL0 命名服务模块使用 `--portable`：
 
 ```powershell
-$py = 'python'  # Python 3.12+
-$env:PATH = '<MSYS2_MINGW64_BIN>;<PYTHON312_DIR>;' + $env:PATH
-
-& $py -B fenestra.py module .\examples\hello\module.c `
+python -B fenestra.py module .\examples\hello\module.c `
   --id hello --portable --output-dir build\hello-z63 --overwrite
 ```
 
-模块 ID 最长 15 个字符，只允许小写字母、数字、`_`、`-`；FAT32 卡主文件名保持 `<= 8` 字符更稳妥。`module.json` 记录源码和预检结果，不是运行时目录。把生成的 `<id>.wlm` 放到卡上 `A:\FENESTRA\`（`src/platform/z63_c201/storage_paths.h:7-10`）。
+模块 ID 最长 15 个字符，只允许小写字母、数字、`_`、`-`；FAT32 卡主名
+保持 `<= 8` 个字符更稳妥。卡上目录是 `A:\FENESTRA\`，模块文件为 `.wlm`，
+不是 `.zplugin`、不是刷机包。
 
-## 2. 挂到 Nikon 原生菜单
+## 2. 原生菜单注入
 
-当功能需要用户修改参数时，先在对应 Nikon 原生页面确定落点，再新增 Port 侧原生菜单路由。流程如下：
+在对应 Nikon 原生页面先固定：page id、descriptor、rows、header、events、
+导航表、终止事件、enter/select 事件和原始字节。当前 C2.01 的页面/文本/
+导航门禁入口为 `0x403edb18`、`0x40339f30`、`0x403c0464`。
 
-1. 记录目标页面的 `page id`、descriptor、rows、events、导航表、终止事件和 enter/select 事件；用 C2.01 EG 的原始字节/哈希核对，参考 `src/platform/z63_c201/menu.c:109-140` 和 `analysis/menu-analysis.md:81-130`。C2.01 既有页面/文本/导航门禁是 `0x403edb18`、`0x40339f30`、`0x403c0464`（见地址表与 `host/build_z63_card_port.py:28-32`）。
-2. 用 `fx_native_menu_build()` 构造复制页，用 `fx_native_menu_link()` 把新行接入现有导航；保留 Back、Menu、滚动和条件事件，只替换四个 enter 动作（`include/fenestra_native_menu.h:37-52`，`src/native_menu.c:5-97`）。不要原地改 stock 数组，也不要把子页已经改写的 handlers 再当源表。
-3. 在 Port 中为页面 getter、文本 getter、导航或动作回调增加路由；每个新增 site 都要在 `host/build_z63_card_port.py` 或 C2.01 profile 中固定 `address + length + SHA-256/原字节`，构建时 fail closed。新增参数的控制 ID、父子关系、revision 和回调所有权要稳定，避免误触旧控件。
-4. Fenestra 页面只保留管理入口（状态、Enable/禁用、Reset/Back）。参数行调用你的 provider，并由你的模块保存/恢复 stock 值；不要创建第二个重复的参数菜单。
+流程：
 
-改完菜单后至少验证：Fenestra 行数/顺序、进入目标原生菜单的 page identity、select/back/scroll 事件、控制值和复现性；QEMU 没有扫描输出像素，菜单可见性用已发布 descriptor 的 count/row/control 数量和 UI 事件回执证明（`qemu-acceptance-board:16-19`）。
+1. 复制整个页面与事件表；保留 Back、Menu、滚动和条件事件，只替换四个
+   enter 动作。使用 `fx_native_menu_build()` / `fx_native_menu_link()`，不要
+   原地修改 stock 表，也不要把已改写的副本继续当 donor。
+2. **规避 bit-9 坑位。** 不要整行照搬 donor。`FxNativeRow.word[4]` 的
+   `0x10`/`0x200`/`0x2000` 会把文本路由离 `fx_z63_menu_text` 的 type-2
+   路径；其中 bit 9 是 `0x200`。新行必须：
 
-## 3. 中文字库与文案
+   ```c
+   row->word[0] = text_id;
+   row->word[2] = 0xffffu;
+   row->word[4] = (donor->word[4] & ~UINT32_C(0x221d)) | UINT32_C(0x40);
+   row->word[5] = 0xffffu;
+   row->word[6] = control_id;
+   ```
 
-把合法来源的 MiSans 用 Nikon HIF 结构打包为 `ZH_CN.HIF`，放到 `A:\FENESTRA\FONTS\ZH_CN.HIF`。字体加载器只接受 52 B–4 MiB 的有效 HIF，发布 fid=2 的指针/大小并复用缓存；恢复时不得释放仍被 stock 字体缓存持有的缓冲（`include/zh_font_loader.h:11-29`, `include/zh_font_loader.h:135-154`, `src/platform/z63_c201/assets/font_loader.c:222-398`）。通过 `z63.c201.assets` 的 FONT APPLY/RESTORE 操作，不要直接写固件全局指针。
+   测试至少检查 `(word[4] & 0x221d) == 0`、`(word[4] & 0x40) == 0x40`、
+   `word[2] == 0xffff`、`word[5] == 0xffff`。
+3. 在 Port 注册页面 getter、文本 getter、导航/动作回调路由；每个新增站点
+   都加前像门禁。菜单关闭时必须恢复 stock 页面、文本和事件入口。
+4. 宿主测试覆盖：启用前后 row 数量、顺序、page identity、文本/字体 ID、
+   select/back/scroll 事件和控制值回退。模拟注入不能替代真实屏幕像素验收。
 
-交付组合默认开启中文：首次进入插件/启动流程时检查 `ZH_CN.HIF` 和状态，已安装则 APPLY；文件缺失或校验失败时记录状态并保留 stock 字体，不阻塞启动。多个插件不要重复抢占字体服务；至少提供一个可见的管理入口提示“Chinese font / Restore stock font”。这项默认开启是产品约定，不是当前通用 Port 自动具备的行为（见上节第 2 条）。
+## 3. MiSans 覆盖检查
 
-## 4. 编译 Core、Loader、Port 与检查包
-
-```powershell
-$eg = '<path\to\stock-c201-eg.bi>'
-
-& $py -B fenestra.py card-loader --target z63-c201 --firmware $eg --output build\loader-z63 --overwrite
-& $py -B fenestra.py card-core --output build\core-z63 --overwrite
-& $py -B fenestra.py card-port --target z63-c201 --firmware $eg --core build\core-z63 --output build\port-z63 --overwrite
-& $py -B fenestra.py zplugin-inspect build\loader-z63\z63-fenestra-c201-loader-candidate.zplugin --target z63-c201 --original $eg
-```
-
-一次性组装卡包（C2.01 必须加 `--no-embedded`，见 `host/build_dist.py:108-112`）：
-
-```powershell
-& $py -B fenestra.py dist --firmware "z63-c201=$eg" --no-embedded --output build\dist-z63 --overwrite
-```
-
-`card-loader` 只生成 loader `.zplugin`；`card-core` 生成共享 `BOOT.BIN`；`card-port` 生成 `BOOT.BIN` 的卡侧副本和 `P_236BBD.BIN`。loader 的 `.zplugin` 是 NOR 安装包，`.wlm` 不是 `.zplugin`。不要运行 `ZFlash*` 或任何刷写命令；本流程只验证本地产物和可审计 diff。
-
-## 5. 宿主测试
-
-最少先跑 C2.01 专用回归和构建门禁；`Z63_STOCK_EG_201` 未设置时构建测试会跳过（`tests/test_z63_boot.py:32-56`）：
+目标卡上文件为 `A:\FENESTRA\FONTS\ZH_CN.HIF`。先使用离线工具检查字体和
+菜单文案，再提交代码：
 
 ```powershell
-$env:Z63_STOCK_EG_201 = $eg
-& $py -B -m unittest discover -s tests -p "test_z63_*.py" -v
-& $py -B -m unittest discover -s tests -p "test_z63_services.py" -v
-& $py -B verify_source.py
+python -B tools\hif_reader.py <FONT_INPUT> > build\misans-coverage.json
+python -B tools\stock_zh_glyph_guard.py `
+  --labels <LABELS_JSON> `
+  --stock <STOCK_COVERAGE_JSON> `
+  --misans <MISANS_COVERAGE_JSON>
 ```
 
-新插件至少应有一个宿主状态机/边界 fixture，参考 `tests/test_z63_services.py:17-53` 的编译运行方式；覆盖首次 `FX_BUSY`、陈旧 revision、provider 失败回退、恢复 stock 和退出路径。不要用 mock 通过代替 QEMU 或真机输出证据。
+- `hif_reader.py` 校验 HIF v1.0.2 writer subset，输出字库实际可用 code point，
+  会过滤 UI 不可用映射和空白非空格字形。
+- `stock_zh_glyph_guard.py` 只在有明确 stock/MiSans `version:1` 覆盖清单时
+  放行；MiSans 只是对照字体，不能替代 stock 证据。
+- 可选的 `--header` 只在全部标签通过 stock 检查时生成。
+- 运行时通过 `z63.c201.assets` 的 FONT APPLY/RESTORE 发布 fid=2，不直接写
+  全局指针；文件缺失、尺寸超界、解析失败或应用失败必须回退 stock 字体。
 
-## 6. QEMU 验证流程
+## 4. 构建与离线验证
 
-本轮文档任务不启动 QEMU；需要运行时，每次只允许一个 QEMU 实例，并在启动前确认没有遗留实例。**不要使用 QEMU gdbstub**（`-s`/`-gdb`）；C2.01 交接记录说明 TCG 多核下 gdbstub 不可靠，使用 QMP 的 `x/` 内存读取，单次读并按返回格式复核（`local-handoff-notes:97-99`）。
+构建器需要维护者提供的授权只读输入时，只通过构建命令参数传入；命令输出、
+提交说明和文档中不要写入该输入的真实路径、文件名或内容。C2.01 卡包必须
+使用 `dist --no-embedded`。通用步骤：
 
-建议按以下顺序收集一份可复现证据：
+```powershell
+python -B fenestra.py card-core --output build\core-z63 --overwrite
+python -B fenestra.py card-port --target z63-c201 --core build\core-z63 `
+  --output build\port-z63 --overwrite
+python -B -m unittest tests.test_z63_item51 tests.test_z63_debug_bridge `
+  tests.test_z63_fenestra_gate -v
+```
 
-1. 固定并记录 `BOOT.BIN`、`P_236BBD.BIN`、`.wlm`、字体文件和卡配置的 SHA-256。
-2. 启动后从控制页读取 `phase=4`、`gate READY`、`core_stage=8`、`core_result=0`；再确认 worker 入口、UI descriptor/control 数量、provider 读回和事件注入结果。
-3. 若涉及持久配置，做 Boot 1 注入 + Boot 2 冷启动；C2.01 本分支没有 virtual NVM，持久化必须来自插件卡文件或明确的启动配置路径。
-4. 把 QEMU 注入、模拟输入和硬件结果分开记录。QEMU 无扫描像素，不能证明真实显示/字体像素；模拟 NV12、EVR 或 gyro 输入不能证明真实传感器、录像或机身硬件行为（`qemu-acceptance-board:48-62`）。
+若命令需要 `--firmware`/`--original` 之类的授权输入，由本地维护者按构建器
+`--help` 提供，不在仓库文档中保存任何私有输入引用。
 
-## 7. 真机安全红线
+## 5. 受控 debug bridge
 
-- 禁止访问未授权的私有备份目录或实体存储卡，开发构建仅在本地隔离目录执行。
-- 禁止刷卡、写卡、刷机、运行 `ZFlash*`/AnyZCam 安装命令或任何 NOR/NAND 写入；只生成本地产物与可审阅 diff。
-- 禁止在文档、提交、日志或提交信息中放入相机序列号、密钥、私有完整固件或私有字体包。
-- 单 QEMU、无 gdbstub；真机运行和 USB/卡/PTP/硬件验收必须由负责人在明确授权下单独完成，助手不得自我认证。
+`debug_bridge.wlm` 需在菜单中显式启用；默认关闭。主机侧统一使用
+`scripts/z63_debug_cli.ps1` 或 `scripts/z63_debug_cli.sh`，输出 JSON；命令、
+`--json` 样例及拒绝矩阵见 [debug bridge 指南](../z63-debug-bridge.md)。
 
-完成后把“已验证（构建/宿主/QEMU/真机）”和“未验证”分开汇报；没有实际证据的项目写“未测”，不要用菜单标签或静态可解析代替输出验收。
+## 6. 完成检查
+
+- 新增/修改文件已脱敏：没有本机绝对路径、密钥、序列号、私有输入/字体引用。
+- `.wlm` 通过打包预检；Port 构建器所有新增前像门禁实际执行，未跳过。
+- 阶段 6 映射、`flags=0x3`、bit-9 清位和 stock 回退都有对应单测。
+- MiSans/stock 字库覆盖检查有明确输入与结果；无证据时标记“未测”。
+- 报告区分离线构建、宿主测试、QEMU 和真机；未实际运行的项不写成已通过。

@@ -6,7 +6,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "host"))
-from z63_ptp_profile import load  # noqa: E402
+from z63_ptp_profile import verify as verify_ptp  # noqa: E402
+from z63_debug_preimages import verify as verify_debug  # noqa: E402
 
 
 def main():
@@ -15,7 +16,9 @@ def main():
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()
     try:
-        _, report = load(args.firmware)
+        original = args.firmware.read_bytes()
+        report = verify_ptp(original)
+        report["debug"] = verify_debug(original)
     except (OSError, ValueError) as error:
         print(json.dumps({"ok": False, "error": str(error)}, indent=2))
         return 1

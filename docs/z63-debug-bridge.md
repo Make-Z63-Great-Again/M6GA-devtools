@@ -1,103 +1,174 @@
-# Z6III C2.01 read-only debug bridge
+# Z6III C2.01 受控 debug bridge
 
-`debug_bridge.wlm` is a portable EL0 menu module. The C2.01 Port owns the
-USB/PTP endpoint and the privileged probes; the module only presents an
-explicit `Enable USB debug` / `Disable USB debug` switch and polls the bound
-`z63.debug.bridge` provider. Default state after every boot is **disabled**.
+`debug_bridge.wlm` 是可显式启用的 EL0 菜单模块。Port 持有 USB/PTP 端点和
+受控探针；模块只提供 `Enable USB debug` / `Disable USB debug`、状态与
+触发回执。每次启动默认 **disabled**。
 
-## Safety boundary
+## 安全边界
 
-- No operation writes memory, Flash, NOR, NAND, NVM, firmware or native code.
-- No arbitrary native-call, shell, module upload, binary loader or Flash
-  install path exists through this protocol. `WRITE_MEMORY` is a deliberately
-  rejected wire opcode for fail-closed testing.
-- Memory reads are restricted to the C2.01 DDR window
-  `0xa00000000..0xa40000000`, length `1..512`, and every touched 4 KiB page is
-  translation-probed before a volatile byte read. Device/MMIO is outside the
-  accepted range.
-- Registers are a fixed read-only list: `CurrentEL`, `DAIF`, `TTBR0_EL1`,
-  `TTBR1_EL1`, `TCR_EL1`, `MAIR_EL1`, `VBAR_EL1`, `TPIDRRO_EL0`, `CNTPCT_EL0`,
-  `CNTFRQ_EL0`.
-- Host triggers are a fixed whitelist: `selftest` and `ui-refresh`. They are
-  delivered to `debug_bridge.wlm`, acknowledged back to the Port and exposed
-  as status readback. They do not navigate the stock menu, synthesize inputs
-  or call firmware functions by address.
-- Closing the module binding, disabling the menu switch, a module panic,
-  PTP session change or shutdown revokes the endpoint.
+- **严禁写 Flash/NOR/NAND。** `WRITE_MEMORY`、`FLASH_WRITE/ERASE`、
+  `NOR_WRITE/ERASE`、`NAND_WRITE/ERASE` 是永久拒绝的 opcode；即使带 payload
+  或伪参数也返回 `denied`，CLI 对同名命令在打开 USB/PTP 前退出码 2。
+- 不提供任意地址写、native call、shell、模块上传、二进制加载或刷机入口。
+- RAM 读取只允许 C2.01 DDR `[0xa00000000, 0xa3fffffff]`，单次 `1..512` 字节；
+  每个触及的 4 KiB 页先做翻译检查。MMIO/设备区不在允许范围。
+- 可控状态注入只落在 `FxZ63DebugState` 内 256 B 调试 scratch；
+  `PROBE_WRITE` 校验边界与可写 RAM 翻译后复制，主机立即回读。调用方不能
+  提供目标地址。
+- 寄存器读取是固定只读列表：`CurrentEL`、`DAIF`、`TTBR0_EL1`、
+  `TTBR1_EL1`、`TCR_EL1`、`MAIR_EL1`、`VBAR_EL1`、`TPIDRRO_EL0`、
+  `CNTPCT_EL0`、`CNTFRQ_EL0`。
+- 遥控按键只接受 `up/down/left/right/ok/menu/back` 七个白名单键；宿主触发
+  只接受 `selftest` 和 `ui-refresh`；模块健康测试只读快照已加载 WLM。
+- WLM 热开关只切换 worker 的 `runtime_enabled` 门，不卸载模块、不改卡文件、
+  不加载固件、不按地址调用任意函数。
+- `CONFIG_GET`/`CONFIG_SET` 读取、写入并立即回读卡文件
+  `A:\FENESTRA\GATE.CFG`（magic、`master_on`、CRC32）。它是卡文件，不是
+  内部 NVM/Flash；写入不会静默切换当前运行的 Fenestra 总开关。
+- 同一个非零 `request_id` 携带完全相同的请求时，返回缓存回复，不重复按键、
+  切换模块或写卡；同号但内容不同返回 `integrity`。
+- 关闭模块绑定、菜单禁用、模块 panic、PTP 会话变化或关机都会撤销端点。
 
-## C2.01 stock preimages
+## 前像
 
-The exact 88,830,365-byte C2.01 EG (`SHA-256 236bbd87...`) is checked by
-`host/z63_ptp_profile.py`; mismatches abort Port generation before output.
+构建器校验 C2.01 原厂 PTP hook、回调、调用点、会话字和运行时指令字；调试
+遥控入口（`0x403eddf0`、`0x403edebc`、`0x40d325a0`、`0x4017ffc4`、
+`0x40180184`）与 20 个运行时字由 `host/z63_debug_preimages.py` 固定。
+运行前像不符时记录错误、强制关闭 PTP，并让绑定 attach 返回 `FX_INTEGRITY`。
 
-| Item | Address | Length | SHA-256 |
-| --- | ---: | ---: | --- |
-| PTP lookup hook | `0x40830ce4` | 16 | `e7a0eaaf88320d5ef968d15c8dc951f897a1eb0710b84ff341da5f9a633c8e7c` |
-| PTP session hook | `0x4082f8dc` | 16 | `16af5555c915553621fbc027032c6a295e86d76ea60ee7aa3c15122e251e6d20` |
-| PTP operations hook | `0x40363bb4` | 16 | `0b5edb347f954483ab00f9ef40d860b249ac4f7ec3aaa1c23a169c9fbfb513e6` |
-| PTP payload | `0x40831300` | 16 | `4bf0d5929cf7585759315d760e9cc2ffdcecd4d286cd895946c6ea790b8be892` |
-| PTP capacity | `0x4083133c` | 8 | `e7faac6675aa155fee654b059e50adb7f4436b1f67906ac00edd187decebb138` |
-| PTP incoming | `0x408313e4` | 8 | `c97468c646b68f998803e298ac602e1ab354727f5b2a5208b55f1780dcc807a7` |
-| PTP response | `0x408313f0` | 16 | `55eca13144a775733578609eb8c07992a8179dff19321fafb2bb0c2253e42b1d` |
-| PTP send | `0x408316c0` | 16 | `b06d974d4768a724878aab443d55dd8893191c505357142cc14b4bd94fd3b90b` |
+## 线协议
 
-The build also verifies call sites, the session word `0xa04afda4c`, the
-operations array `0xa04afe2f0` with capacity `0x200`, and exact original
-instruction words. At runtime `fx_z63_ptp_probe()` rechecks the unmodified
-callback/continuation words before the endpoint can be enabled. Failure logs
-`PTP stock preimage mismatch; bridge disabled`, forces PTP off, and makes the
-binding attach fail with `FX_INTEGRITY`.
+USB 复用 Fenestra `FXP2` 厂商操作 `0x95e0..0x95e3`，调试后端操作为 `10`。
+请求固定 32 B 头：`FDBG`、版本 `2`、opcode、非零 request id、arg0、
+address/u64、arg1、reserved=0；仅 `PROBE_WRITE` 可附加最多 64 B payload。
+回复为 `FDBR` v2，含 status、length、controlled flag bit 0、trigger 完成序号，
+data 最多 768 B。
 
-## Wire protocol
+可用 opcode：`STATUS(1)`、`REGISTERS(2)`、`READ_MEMORY(3)`、`MODULES(4)`、
+`LOGS(5)`、`MENU(6)`、`TRIGGER(7)`、`REMOTE_KEY(10)`、
+`REMOTE_TOGGLE(11)`、`REMOTE_TEST(12)`、`CONFIG_GET(13)`、
+`CONFIG_SET(14)`、`PROBE_WRITE(15)`、`PROBE_READ(16)`。
+拒绝 opcode：`WRITE_MEMORY(9)`、`FLASH_WRITE/ERASE(17/18)`、
+`NOR_WRITE/ERASE(19/20)`、`NAND_WRITE/ERASE(21/22)`。
 
-USB uses the existing Fenestra `FXP2` vendor operations `0x95e0..0x95e3` on
-Windows WPD or Linux/macOS PyUSB. The debug backend operation is `10`.
-Requests are 32 bytes: `FDBG`, version `1`, operation, nonzero request id,
-arg0, address/u64, arg1 and reserved zero. Replies are `FDBR` with status,
-length, read-only flag bit 0 set, completed trigger sequence and reserved zero.
-Payloads are bounded to 768 bytes.
+`STATUS` 中 `read_only=0` 只表示存在受控写/注入 opcode；Flash/NOR/NAND/NVM/
+固件/任意内存写标志始终为 false。日志是 16 条内存 ring，不是完整固件日志。
 
-Operations: `STATUS(1)`, `REGISTERS(2)`, `READ_MEMORY(3)`, `MODULES(4)`,
-`LOGS(5)`, `MENU(6)`, `TRIGGER(7)` and explicitly denied `WRITE_MEMORY(9)`.
-Each call is an independent `FXP2` query; memory and log/module pagination are
-host-side loops. Logs are the bridge's 16-record in-memory lifecycle/trigger
-ring, not a full firmware log export. Module records describe active C2.01
-workers.
+## CLI
 
-## Build and test
+统一使用脱敏包装脚本；显式执行才打开 USB，`import` 不会连接相机。
 
 ```powershell
-$env:PATH = '<MSYS2_MINGW64_BIN>;<PYTHON312_DIR>;' + $env:PATH
-python -B fenestra.py module modules\debug_bridge\module.c --id debug_bridge --portable --required 0x310000 --output-dir build\debug_bridge --overwrite
-$env:Z63_STOCK_EG_201 = '<path\to\stock-c201-eg.bi>'
-python -B tools\verify_c201_ptp_preimages.py $env:Z63_STOCK_EG_201
-python -B -m unittest tests.test_z63_debug_bridge tests.test_z63_boot -v
+.\scripts\z63_debug_cli.ps1 status --json
+.\scripts\z63_debug_cli.ps1 registers --json
+.\scripts\z63_debug_cli.ps1 modules --json
+.\scripts\z63_debug_cli.ps1 logs --all --json
+.\scripts\z63_debug_cli.ps1 menu --json
+.\scripts\z63_debug_cli.ps1 read --address 0xa00000000 --length 256 --json
+.\scripts\z63_debug_cli.ps1 trigger --action selftest --json
+.\scripts\z63_debug_cli.ps1 key --code ok --json
+.\scripts\z63_debug_cli.ps1 toggle --module nraw_tier --state off --json
+.\scripts\z63_debug_cli.ps1 run-test --target all --json
+.\scripts\z63_debug_cli.ps1 config-get --key 0 --json
+.\scripts\z63_debug_cli.ps1 config-set --key 0 --value 1 --json
+.\scripts\z63_debug_cli.ps1 probe-write --offset 0 --hex aabbccdd --json
+.\scripts\z63_debug_cli.ps1 probe-read --offset 0 --length 4 --json
 ```
 
-Copy `debug_bridge.wlm` to `A:\FENESTRA\` through the normal authorized card
-workflow; this repository's build and tests never write a card, run QEMU or
-claim physical-camera acceptance.
+Linux/macOS：
 
-CLI (explicit invocation opens USB; import does not):
+```sh
+scripts/z63_debug_cli.sh status --json
+```
+
+### `--json` 输出样例
+
+`config-get --key 0 --json` 的代表性结果（设备身份字段可省略）：
+
+```json
+{
+  "command": "config-get",
+  "read_only": false,
+  "command_is_read_only": true,
+  "flash_write": false,
+  "nvm_write": false,
+  "firmware_write": false,
+  "nor_write": false,
+  "nor_erase": false,
+  "nand_write": false,
+  "nand_erase": false,
+  "arbitrary_memory_write": false,
+  "payload_limit": 1024,
+  "result": {
+    "key": 0,
+    "value": 1,
+    "name": "gate.master_on",
+    "storage": "A:\\FENESTRA\\GATE.CFG",
+    "present": true,
+    "writable": true,
+    "volatile": false
+  }
+}
+```
+
+`probe-write --offset 0 --hex aabbccdd --json`：
+
+```json
+{
+  "command": "probe-write",
+  "read_only": false,
+  "command_is_read_only": false,
+  "flash_write": false,
+  "nvm_write": false,
+  "firmware_write": false,
+  "nor_write": false,
+  "nor_erase": false,
+  "nand_write": false,
+  "nand_erase": false,
+  "arbitrary_memory_write": false,
+  "result": {
+    "offset": 0,
+    "bytes": 4,
+    "sha256": "5c1c4d3c7c3c4b0d4c4e6c6f2b7e5d3a3b6e1d7f8f0a0b0c0d0e0f1011121314",
+    "readback_verified": true
+  }
+}
+```
+
+`flash-write --json` 在主机侧拒绝，退出码 2，不会打开 USB/PTP：
+
+```json
+{
+  "command": "flash-write",
+  "accepted": false,
+  "reason": "Flash/NOR/NAND write and erase operations are prohibited; only controlled RAM and GATE.CFG state are available",
+  "flash_write": false,
+  "nvm_write": false,
+  "nor_write": false,
+  "nor_erase": false,
+  "nand_write": false,
+  "nand_erase": false,
+  "arbitrary_memory_write": false
+}
+```
+
+`write-memory`、`flash-erase`、`nor-write`、`nor-erase`、`nand-write`、
+`nand-erase` 同样被拒绝；不要尝试用 `probe-write` 或任何参数绕过此边界。
+
+## 构建与验证
 
 ```powershell
-python -B host\z63_debug_cli.py status
-python -B host\z63_debug_cli.py registers
-python -B host\z63_debug_cli.py modules
-python -B host\z63_debug_cli.py logs --all
-python -B host\z63_debug_cli.py menu
-python -B host\z63_debug_cli.py read --address 0xa00000000 --length 256
-python -B host\z63_debug_cli.py trigger --action selftest
+.\scripts\build_debug_bridge.ps1
+python -B -m unittest tests.test_z63_debug_bridge tests.test_z63_fenestra_gate -v
+python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
 ```
 
-All commands emit JSON with `read_only: true`. There is no write command.
+构建器需要的授权原厂输入由维护者本地提供；命令示例不保存其路径或文件名。
+本仓库构建和测试不写卡、不运行 QEMU、不声明物理相机验收。
 
-## Verification boundary
+## 验证边界
 
-Host tests compile and run the protocol fixture, the module state-machine
-fixture, a fake FXP2/WPD-style transport and the real portable `.wlm` compiler
-path. Static preimage verification uses the pinned stock EG when
-`Z63_STOCK_EG_201` is set. QEMU, card writes, physical USB/PTP enumeration,
-real menu rendering and runtime acceptance are intentionally unverified here.
-Concurrent page unmapping while a memory read is in progress is not an atomic
-snapshot; reads are best-effort and report `atomic_snapshot: false`.
+宿主测试覆盖真实协议实现、模块状态机、伪 `FXP2/WPD` 传输、C2.01 Port
+集成夹具和 `.wlm` 编译路径；设置授权原像后才执行完整静态前像核验。QEMU、
+卡写入、物理 USB/PTP 枚举、真实菜单渲染和真机运行均未在此声明通过。
+并发页表变化时 RAM 读取不是原子快照，结果标记 `atomic_snapshot: false`。
