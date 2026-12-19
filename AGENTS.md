@@ -1,0 +1,69 @@
+# AGENTS.md — fenestra-devtools
+
+本文件对本仓库所有目录生效。中文为主；提交说明用英文。
+
+## 仓库用途
+
+Fenestra（Nikon Z6III，固件 C2.01）的开发文档、离线工具链与受控调试 CLI。这里是**只读为主**的仓库：读卡、读调试桥、解码启动诊断、审计配置、校验前置条件；唯一带写入能力的是卡部署工具，且只写卡上 `FENESTRA\` 目录。
+
+## 目录结构
+
+| 目录 | 内容 |
+|---|---|
+| `host/` | 调试 CLI（`z63_debug_cli.py`）、PTP 客户端与传输层（WPD、WinUSB）、C2.01 前像与设备档案 |
+| `tools/` | 离线工具：启动诊断解码、`GATE.CFG` 检查、FAT32 8.3 审计、HIF/UI 检查、WLM 脚手架、卡部署、冒烟采集、公开闸门 |
+| `scripts/` | 调试 CLI 的 PowerShell/shell 包装 |
+| `docs/` | 架构、调试桥手册、CLI 快速上手、各类审计与安全说明 |
+| `skills/` | 四个 Agent `SKILL.md` 工作流（调试桥、开发、中文字体、原生菜单） |
+| `tests/` | 自包含单元测试，不需要相机或原厂输入 |
+
+## 本机工具
+
+本机路径不写进仓库，实际取值在 `AGENTS.host.md`（已 gitignore）。
+
+| 变量 | 含义 |
+|---|---|
+| `PYTHON` | 调试 CLI 包装脚本使用的 Python 可执行文件，未设则用 `python` |
+| `FENESTRA_LLVM_BIN` | 可选。工具链 bin 目录，仅在本机运行需要 LLVM 的离线工具时设置 |
+
+## 调试 CLI 用法
+
+所有子命令都输出 JSON（包装脚本自动加 `--json`）：
+
+```powershell
+# 只读子命令：诊断、体检、冒烟、状态、寄存器、读内存、模块、日志、菜单、配置读、探针读、监视、尾随日志
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\z63_debug_cli.ps1 doctor
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\z63_debug_cli.ps1 diagnose
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\z63_debug_cli.ps1 smoke --report <new-report.json>
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\z63_debug_cli.ps1 read --address 0x401ff000 --length 76 --output <BOOT-DIAG-76.bin>
+python -B tools\boot-diag-decode.py <BOOT-DIAG-76.bin>
+```
+
+`FORBIDDEN_COMMANDS` 里的命令（Flash/NOR/NAND 写、NVM 写、固件加载、任意地址写）在 CLI 里被硬性拒绝，不要尝试绕过。详细说明见 `docs/z63-debug-bridge.md`、`docs/DEBUG-CLI-QUICKSTART.md`。
+
+## 常用命令
+
+```powershell
+# 公开闸门：每次提交前必须 0 违规
+python -B tools\check_public_sanitization.py
+
+# 全部测试（不需要相机）
+python -B -m unittest discover -s tests
+```
+
+跑完测试会留下 gitignore 的残留目录（`build/`、`samples/`、`tools\__pycache__\`），清理后再看 `git status`。
+
+## 硬约束
+
+1. **绝不写相机 Flash/NOR/NAND/NVM，不刷固件。** 本仓库所有工具都不该有这类能力；新增代码如果碰机身内部存储，直接不做。
+2. **不写卡。** 实体卡只由主管写。`tools/fenestra_deploy.py` 是给主管用的卡部署工具，worker 不要运行它；开发/验证只在离线目录和单元测试里做。
+3. **新功能默认关。** 涉及开关、门控的工具改动，默认行为必须是"不做"。
+4. **开机早期禁止卡 I/O。** 如果改到会影响相机端开机流程的东西（极少见），`APP_READY` 之前不得有卡读写；且改开机流程必须 QEMU 冷启通过才能出包。
+5. **不自行 push。** 本地提交可以，推送由主管统筹。
+6. **提交前过 `tools/check_public_sanitization.py`。** 本机路径、固件文件名/哈希、`out/` 报告、日志、二进制、模型/会话标识一律不进仓库。
+
+## 提交规范
+
+- 提交小而独立；通用 Fenestra 工具改动与 Z63 专有改动分开，方便提上游。
+- 新增 CLI 子命令必须同时进 `READ_ONLY_COMMANDS` 或明确归入受控写入，不能有"未分类"的命令。
+- 汇报写明：commit、验证结果（跑了哪个闸门、哪个测试集、结果数字）。没验证的不要写成已验证。
