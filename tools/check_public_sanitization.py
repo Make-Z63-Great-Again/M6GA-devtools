@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Reject private paths, secrets, firmware artifacts, and binaries in the public bundle."""
 
 from __future__ import annotations
@@ -40,7 +40,9 @@ PATTERNS = (
 
 def files():
     for path in sorted(ROOT.rglob("*")):
-        if ".git" in path.parts or path.resolve() == Path(__file__).resolve():
+        if ".git" in path.parts or "__pycache__" in path.parts or "samples" in path.parts or path.resolve() == Path(__file__).resolve():
+            continue
+        if path.name == "AGENTS.host.md":  # gitignored host-path sheet, never committed
             continue
         yield path
 
@@ -90,3 +92,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

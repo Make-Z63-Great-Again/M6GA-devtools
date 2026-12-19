@@ -422,6 +422,33 @@ class EnumerationTests(WinUsbFixture):
         self.assertTrue(selected["ready"])
 
 
+class TransportSelectionTests(WinUsbFixture):
+    """Windows picks WinUSB only when WPD exposes zero Nikon interfaces."""
+
+    def _select(self, wpd_paths):
+        import ptp_transport
+        from unittest import mock
+        with mock.patch.object(ptp_transport, "_wpd_interface_paths", return_value=wpd_paths), \
+                mock.patch.object(ptp_transport.sys, "platform", "win32"):
+            return ptp_transport.open_native_transport(
+                profile="auto", timeout_ms=5000)
+
+    def test_wpd_without_nikon_falls_back_to_winusb(self):
+        transport = self._select([
+            r"\\?\SWD#WPDBUSENUM#_??_USBSTOR#Disk&Ven_JBL&Prod_PS3500#x"
+            r"#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}#{6ac27878-a6fa-4155-ba85-f98f491d4f33}",
+        ])
+        self.assertIsInstance(transport, winusb.WinUsbPtp)
+
+    def test_wpd_with_nikon_keeps_wpd(self):
+        import ptp_wpd
+        transport = self._select([
+            r"\\?\SWD#WPDBUSENUM#_??_USB#VID_04B0&PID_0454#serial#0"
+            r"#{6ac27878-a6fa-4155-ba85-f98f491d4f33}",
+        ])
+        self.assertIsInstance(transport, ptp_wpd.WpdPtp)
+
+
 class WinUsbProtocolTests(WinUsbFixture):
     def test_lifecycle_endpoints_and_identity(self):
         with self.transport(read_chunk=512) as transport:
