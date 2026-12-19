@@ -67,3 +67,14 @@ python -B -m unittest discover -s tests
 - 提交小而独立；通用 Fenestra 工具改动与 Z63 专有改动分开，方便提上游。
 - 新增 CLI 子命令必须同时进 `READ_ONLY_COMMANDS` 或明确归入受控写入，不能有"未分类"的命令。
 - 汇报写明：commit、验证结果（跑了哪个闸门、哪个测试集、结果数字）。没验证的不要写成已验证。
+
+## Collaboration rules
+
+- Use a branch named `<topic>-<yyyymmdd>` from the current `main` or the explicitly documented dependency branch. Keep one theme per pull request.
+- PR descriptions must include background, changed files and behavior, validation (QEMU and/or real camera), and known limitations.
+- Run `tools/check_public_export.py` or this repository's documented public sanitization check before pushing, and require zero findings. Never include `out/`, logs, local absolute paths, private keys, or factory images.
+- Never push `main`, force-push another developer's branch, or merge a pull request. Maintainers decide review and merge.
+- Commit messages use `<type>(<scope>): <imperative summary>`, for example `fix(port): bound APP_READY retry`.
+- Safety rules are mandatory: never write camera Flash, NOR, NAND, or NVM. No card I/O before APP_READY. New features default off. QEMU and host evidence must be labeled separately from real-camera acceptance.
+- Repository roles are separate. `fenestra-z6iii` contains source, Port, Core, and WLM modules. `fenestra-devtools` contains the host debug bridge and deployment tooling. `qemu-z63` contains the offline emulator and fixtures. `Z63-Ultra` contains the public project portal and status documents.
+- Machine-specific paths and credentials belong in the gitignored `AGENTS.host.md`, never in tracked files.
