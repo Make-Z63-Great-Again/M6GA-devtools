@@ -68,6 +68,29 @@ python -B -m unittest discover -s tests
 - 新增 CLI 子命令必须同时进 `READ_ONLY_COMMANDS` 或明确归入受控写入，不能有"未分类"的命令。
 - 汇报写明：commit、验证结果（跑了哪个闸门、哪个测试集、结果数字）。没验证的不要写成已验证。
 
+
+## 固件解析参考
+
+开发或修复任何相机功能前，先查组织私有仓 `Make-Z63-Great-Again/Z-Firmware-Analysis` 的 `docs/`，其中收录 ZR、Z6III 等 EXPEED 7 固件解析成果。公开仓只引用文档名，不复制解析产物、密钥、固件镜像或文档原文。
+
+入口文档按用途使用：
+
+- `README`：解析仓总览、范围和证据边界。
+- `FEATURE_MAP`、`FUNCTION_CATALOG`：功能与函数索引。
+- `DIFF_Z63_ZR`：Z63 与 ZR 的差异。
+- `PORTING_ZR_TO_Z63`、`PORTING_PLAN`、`PORTING_GAPS`：移植路径、计划和缺口。
+- `MENU_ENABLE`、`MENU_PORTING`：菜单启用与移植参考。
+
+按主题查阅：
+
+- 色彩：`LOG3G10_CURVE`、`COLOR_LUT_PORT`、`LUT_CONSUMERS`、`DSP_PIPELINE`。
+- 视频格式/R3D：`R3D_PAYLOAD`、`FORMAT_WRITER`、`FORMAT_RECORD_FILL`、`MOVIE_CONTAINERS`、`CODEC_MATRIX`。
+- 照片：`EG_PHOTO_PIPELINE`、`HEVC_STILL_*`、`STILL_CODEC_TASKS`。
+- 陀螺仪：`VR_*`、`EG_VR_VIDEO_METADATA`。
+- 系统：`EG_SYSTEM_RUNTIME`、`STORAGE_PLAYBACK`。
+
+使用文档中已核实的地址前，仍需对目标固件版本重新核对。解析产物、密钥、固件镜像和文档原文不得复制进公开仓，公开仓只引用文档名。
+
 ## Collaboration rules
 
 - Use a branch named `<topic>-<yyyymmdd>` from the current `main` or the explicitly documented dependency branch. Keep one theme per pull request.
