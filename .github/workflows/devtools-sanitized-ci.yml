@@ -31,6 +31,8 @@ jobs:
           print(f"py_compile passed: {len(paths)} files")
           PY
       - name: Devtools unit tests
+        env:
+          PYTHONMALLOC: malloc
         run: >-
           python -B -m unittest
           tests.test_debug_cli_smoke
@@ -46,8 +48,6 @@ jobs:
           tests.test_fenestra_ui_lint
           tests.test_w2_memory_map_audit
           tests.test_wlm_binding_audit
-          tests.test_ptp_client
-          tests.test_ptp_winusb
           tests.test_z63_debug_stream
           tests.test_boot_diag_decode
           tests.test_check
@@ -56,5 +56,9 @@ jobs:
           tests.test_verify_wide_crop_nef
           tests.test_z63_shutter_audio
           -v
+      - name: Windows transport unit tests
+        env:
+          PYTHONMALLOC: malloc
+        run: python -B -m unittest tests.test_ptp_client tests.test_ptp_winusb -v
       - name: Export and verify clean bundle
         run: python -B tools/export_devtools_bundle.py
