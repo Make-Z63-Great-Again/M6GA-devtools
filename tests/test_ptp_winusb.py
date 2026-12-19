@@ -440,6 +440,7 @@ class TransportSelectionTests(WinUsbFixture):
         ])
         self.assertIsInstance(transport, winusb.WinUsbPtp)
 
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows WPD ctypes.WinDLL")
     def test_wpd_with_nikon_keeps_wpd(self):
         import ptp_wpd
         transport = self._select([
