@@ -1,0 +1,16 @@
+rounds	feature_id	package_id	wlm	wlm_risk	manifest	manifest_risk	short_wlm	optional_archive_only
+3,4	ai_model_switch	ai_model_switch	ai_model_switch.wlm	LONG	ai_model_switch.manifest.json	MULTIDOT_EXT4	ai_model.wlm	ai_model.jsn
+3,4	battery_guard	battery_guard	battery_guard.wlm	LONG	battery_guard.manifest.json	MULTIDOT_EXT4	battery_.wlm	battery_.jsn
+3,4	cfgmenu	cfgmenu	cfgmenu.wlm	OK	cfgmenu.manifest.json	MULTIDOT_EXT4	cfgmenu.wlm	cfgmenu.jsn
+3,4	org.fenestra.composition_guide	compose	compose.wlm	OK	compose.manifest.json	MULTIDOT_EXT4	compose.wlm	compose.jsn
+1,2,3,4	debug_bridge	debug_bridge	debug_bridge.wlm	LONG	debug_bridge.manifest.json	MULTIDOT_EXT4	debug_br.wlm	debug_br.jsn
+3,4	false_color	false_color	false_color.wlm	LONG	false_color.manifest.json	MULTIDOT_EXT4	false_co.wlm	false_co.jsn
+3,4	gyro_gcsv	gyro_gcsv	gyro_gcsv.wlm	LONG	gyro_gcsv.manifest.json	MULTIDOT_EXT4	gyro_gcs.wlm	gyro_gcs.jsn
+3,4	h265_quality	h265_quality	h265_quality.wlm	LONG	h265_quality.manifest.json	MULTIDOT_EXT4	h265_qua.wlm	h265_qua.jsn
+3,4	nraw_tier	nraw_tier	nraw_tier.wlm	LONG	nraw_tier.manifest.json	MULTIDOT_EXT4	nraw_tie.wlm	nraw_tie.jsn
+3,4	paired_hdr	paired_hdr	paired_hdr.wlm	LONG	paired_hdr.manifest.json	MULTIDOT_EXT4	paired_h.wlm	paired_h.jsn
+3,4	photo_presets	photo_presets	photo_presets.wlm	LONG	photo_presets.manifest.json	MULTIDOT_EXT4	photo_pr.wlm	photo_pr.jsn
+3,4	prores_ctrl	prores_ctrl	prores_ctrl.wlm	LONG	prores_ctrl.manifest.json	MULTIDOT_EXT4	prores_c.wlm	prores_c.jsn
+3,4	r3d_ne	r3d_ne	r3d_ne.wlm	OK	r3d_ne.manifest.json	MULTIDOT_EXT4	r3d_ne.wlm	r3d_ne.jsn
+3,4	raw_quality	raw_quality	raw_quality.wlm	LONG	raw_quality.manifest.json	MULTIDOT_EXT4	raw_qual.wlm	raw_qual.jsn
+3,4	video_color_lut	video_color_lut	video_color_lut.wlm	LONG	video_color_lut.manifest.json	MULTIDOT_EXT4	video_co.wlm	video_co.jsn

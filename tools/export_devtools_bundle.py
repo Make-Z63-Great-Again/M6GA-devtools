@@ -19,7 +19,13 @@ FILES = (
     "docs/fenestra-dev/PLUGIN-GUIDE.md",
     "docs/fenestra-dev/DEVTOOLS.md",
     "docs/fenestra-dev/DEVTOOLS-PROVENANCE.md",
+    "docs/DEBUG-CLI-QUICKSTART.md",
+    "docs/FAT32-8DOT3-AUDIT.md",
+    "docs/GATE-CFG-SAFETY.md",
+    "docs/fxgt2-unified-catalog.md",
     "docs/z63-debug-bridge.md",
+    "docs/z63-shutter-card-quickref.md",
+    "docs/z63-shutter-sound-tools.md",
     "host/platform_profiles.py",
     "host/ptp_client.py",
     "host/ptp_contract.py",
@@ -36,6 +42,7 @@ FILES = (
     "host/z63_ptp_profile.py",
     "scripts/z63_debug_cli.ps1",
     "scripts/z63_debug_cli.sh",
+    "scripts/verify_shutter_card.py",
     "skills/z63-fenestra-debug-bridge/SKILL.md",
     "skills/z63-fenestra-dev/SKILL.md",
     "skills/z63-fenestra-font-zh/SKILL.md",
@@ -45,6 +52,10 @@ FILES = (
     "tests/fixtures/ui_with_findings.json",
     "tests/test_debug_cli_smoke.py",
     "tests/test_debug_trace_analyzer.py",
+    "tests/test_boot_diag_decode.py",
+    "tests/test_check.py",
+    "tests/test_check_gate_cfg.py",
+    "tests/test_fat32_8dot3_audit.py",
     "tests/test_fenestra_deploy.py",
     "tests/test_fenestra_new_wlm.py",
     "tests/test_fenestra_ui_lint.py",
@@ -59,22 +70,33 @@ FILES = (
     "tests/test_w5_zh.py",
     "tests/test_wlm_binding_audit.py",
     "tests/test_z63_debug_stream.py",
+    "tests/test_verify_wide_crop_nef.py",
+    "tests/test_z63_shutter_audio.py",
     "tools/check_public_sanitization.py",
+    "tools/boot-diag-decode.py",
+    "tools/build_shutter_samples.py",
+    "tools/catalog.tsv",
+    "tools/check.py",
+    "tools/check_gate_cfg.py",
     "tools/debug_trace_analyzer.py",
     "tools/export_devtools_bundle.py",
     "tools/fenestra_deploy.py",
     "tools/fenestra_new_wlm.py",
     "tools/fenestra_smoke.py",
     "tools/fenestra_ui_lint.py",
+    "tools/fat32_8dot3_audit.py",
+    "tools/fat32_8dot3_mapping.tsv",
     "tools/hif_reader.py",
     "tools/media_meta_validator.py",
     "tools/nef_xmp_sidecar_tool.py",
     "tools/stock_zh_glyph_guard.py",
     "tools/verify_c201_ptp_preimages.py",
+    "tools/verify_wide_crop_nef.py",
     "tools/w2_memory_map_audit.py",
     "tools/wlm_binding_audit.py",
     "tools/zh_font_bench.py",
     "tools/zh_layout_stress.py",
+    "tools/z63_shutter_audio.py",
 )
 
 README = """# Z6III C2.01 Fenestra DevTools Export
@@ -90,6 +112,16 @@ public `Z63-Ultra/fenestra-devtools` layout.
 - `docs/z63-debug-bridge.md`: controlled debug bridge manual and `--json`
   examples, including `diagnose`, `doctor`, `smoke`, `pipeline`, `watch`,
   `tail-log`, `dashboard` and FDBG v1 read-only auto-negotiation fallback.
+- `docs/DEBUG-CLI-QUICKSTART.md` + `tools/boot-diag-decode.py`: controlled
+  debug CLI quick reference and offline 76-byte boot control-page decoder.
+- `docs/fxgt2-unified-catalog.md`, `docs/GATE-CFG-SAFETY.md` +
+  `tools/check_gate_cfg.py`: read-only FXGT2 unified-catalog / `GATE.CFG`
+  compatibility checks with fail-closed upgrade guidance.
+- `docs/z63-shutter-card-quickref.md`, `docs/z63-shutter-sound-tools.md` +
+  `scripts/verify_shutter_card.py`: offline/read-only shutter-sound WAV/CFG
+  tools, card layout checks and quick reference.
+- `docs/FAT32-8DOT3-AUDIT.md` + `tools/fat32_8dot3_audit.py`: read-only FAT32
+  8.3 short-name audit and explicit WLM short-name mapping.
 - `host/`: read-only PTP client, controlled debug CLI and C2.01 preimage
   profiles.
 - `host/ptp_wpd.py`, `host/ptp_winusb.py`: Windows WPD (comtypes or pure
@@ -101,6 +133,10 @@ public `Z63-Ultra/fenestra-devtools` layout.
 - `tools/fenestra_deploy.py`: safe card deployment with automatic backup,
   protected file preservation and SHA-256 verification.
 - `tools/fenestra_smoke.py`: read-only one-shot smoke collector emitting JSON.
+- `tools/verify_wide_crop_nef.py`: offline, read-only wide-crop NEF metadata
+  verifier.
+- `tools/build_shutter_samples.py`: deterministic generator for the three
+  synthetic shutter-sound sample sets (samples are not committed).
 - `tools/export_devtools_bundle.py`: re-export this sanitized bundle into a new
   temporary directory and verify it again.
 - `.github/workflows/devtools-sanitized-ci.yml`: sanitized CI template for

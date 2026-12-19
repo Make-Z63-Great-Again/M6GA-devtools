@@ -11,6 +11,16 @@ public `Z63-Ultra/fenestra-devtools` layout.
 - `docs/z63-debug-bridge.md`: controlled debug bridge manual and `--json`
   examples, including `diagnose`, `doctor`, `smoke`, `pipeline`, `watch`,
   `tail-log`, `dashboard` and FDBG v1 read-only auto-negotiation fallback.
+- `docs/DEBUG-CLI-QUICKSTART.md` + `tools/boot-diag-decode.py`: controlled
+  debug CLI quick reference and offline 76-byte boot control-page decoder.
+- `docs/fxgt2-unified-catalog.md`, `docs/GATE-CFG-SAFETY.md` +
+  `tools/check_gate_cfg.py`: read-only FXGT2 unified-catalog / `GATE.CFG`
+  compatibility checks with fail-closed upgrade guidance.
+- `docs/z63-shutter-card-quickref.md`, `docs/z63-shutter-sound-tools.md` +
+  `scripts/verify_shutter_card.py`: offline/read-only shutter-sound WAV/CFG
+  tools, card layout checks and quick reference.
+- `docs/FAT32-8DOT3-AUDIT.md` + `tools/fat32_8dot3_audit.py`: read-only FAT32
+  8.3 short-name audit and explicit WLM short-name mapping.
 - `host/`: read-only PTP client, controlled debug CLI and C2.01 preimage
   profiles.
 - `host/ptp_wpd.py`, `host/ptp_winusb.py`: Windows WPD (comtypes or pure
@@ -22,6 +32,10 @@ public `Z63-Ultra/fenestra-devtools` layout.
 - `tools/fenestra_deploy.py`: safe card deployment with automatic backup,
   protected file preservation and SHA-256 verification.
 - `tools/fenestra_smoke.py`: read-only one-shot smoke collector emitting JSON.
+- `tools/verify_wide_crop_nef.py`: offline, read-only wide-crop NEF metadata
+  verifier.
+- `tools/build_shutter_samples.py`: deterministic generator for the three
+  synthetic shutter-sound sample sets (samples are not committed).
 - `tools/export_devtools_bundle.py`: re-export this sanitized bundle into a new
   temporary directory and verify it again.
 - `.github/workflows/devtools-sanitized-ci.yml`: sanitized CI template for

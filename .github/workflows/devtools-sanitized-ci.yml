@@ -24,7 +24,7 @@ jobs:
           python -B - <<'PY'
           from pathlib import Path
           import py_compile
-          paths = sorted(path for root in ("host", "tools", "tests")
+          paths = sorted(path for root in ("host", "scripts", "tools", "tests")
                          for path in Path(root).rglob("*.py"))
           for path in paths:
               py_compile.compile(str(path), doraise=True)
@@ -49,6 +49,12 @@ jobs:
           tests.test_ptp_client
           tests.test_ptp_winusb
           tests.test_z63_debug_stream
+          tests.test_boot_diag_decode
+          tests.test_check
+          tests.test_check_gate_cfg
+          tests.test_fat32_8dot3_audit
+          tests.test_verify_wide_crop_nef
+          tests.test_z63_shutter_audio
           -v
       - name: Export and verify clean bundle
         run: python -B tools/export_devtools_bundle.py
