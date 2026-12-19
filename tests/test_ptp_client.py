@@ -73,7 +73,7 @@ class _FakeCfgMgr:
         self.CM_Get_Device_Interface_ListW=_FakeFunction(self._list)
     def _size(self,size_ptr,guid_ptr,device,flags):
         if self.size_result:return self.size_result
-        c.cast(size_ptr,c.POINTER(c.c_ulong))[0]=len(self.text)
+        c.cast(size_ptr,c.POINTER(c.c_ulong))[0]=len(self.text) + 1
         self.guid_bytes=c.string_at(guid_ptr,16)
         return 0
     def _list(self,guid_ptr,device,buffer,count,flags):
