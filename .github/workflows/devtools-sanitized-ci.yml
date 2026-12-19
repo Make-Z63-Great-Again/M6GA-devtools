@@ -31,6 +31,8 @@ jobs:
           print(f"py_compile passed: {len(paths)} files")
           PY
       - name: Devtools unit tests
+        env:
+          PYTHONMALLOC: malloc
         run: >-
           python -B -m unittest
           tests.test_debug_cli_smoke
