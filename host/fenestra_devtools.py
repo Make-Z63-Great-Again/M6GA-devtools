@@ -1,0 +1,754 @@
+"""Fenestra Z6III DevTools: card read-all, guarded Fenestra writes, closed loop.
+
+Importing this module never opens a camera. Requests are explicit CLI commands
+that speak standard PTP/MTP reads and the camera's fail-closed FDBG v2 card FS.
+"""
+import argparse
+from contextlib import ExitStack, contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import time
+import zlib
+
+from ptp_client import Client, PtpError
+from z63_debug_cli import (
+    BRIDGE_OPERATION, DebugBridgeClient, DebugBridgeError,
+    FS_CHUNK, FS_MAX_FILE_BYTES, FS_MAX_TOTAL_BYTES,
+    validate_card_name, validate_card_read_path,
+)
+from fenestra_card_ptp import (
+    CardPtpError, DEFAULT_CHUNK, MAX_STANDARD_OBJECT, StandardCardReader,
+    safe_output_path,
+)
+
+REQUIRED_PROTOCOL = 2
+BRIDGE_FEATURE_ID = 24
+CARD_WRITE_FEATURE_ID = 31
+
+
+def _json_bytes(data):
+    return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _write_json(path, document):
+    if path is None:
+        return
+    target = Path(path)
+    if target.is_symlink():
+        raise ValueError("state path must not be a symlink")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, target)
+
+
+def _read_json(path):
+    target = Path(path)
+    if target.is_symlink() or not target.is_file():
+        raise ValueError("state file is missing or is a symlink")
+    return json.loads(target.read_text(encoding="utf-8"))
+
+
+@contextmanager
+def open_session(args, *, require_bridge=True):
+    stack = ExitStack()
+    try:
+        if getattr(args, "usbip", None):
+            from ptp_usbip import UsbIpPtp
+            transport = stack.enter_context(UsbIpPtp(
+                args.usbip, timeout_ms=int(getattr(args, "timeout", 10.0) * 1000)))
+        else:
+            from ptp_transport import open_transport
+            transport = stack.enter_context(open_transport(
+                serial=args.serial,
+                device_index=args.device_index,
+                detach_kernel_driver=args.detach_kernel_driver,
+            ))
+        client = Client(transport, timeout=min(30.0, max(3.0, args.timeout)))
+        hello = client.hello()
+        bridge = None
+        if client.capabilities & (1 << (BRIDGE_OPERATION - 1)):
+            bridge = DebugBridgeClient(client)
+        elif require_bridge:
+            raise RuntimeError("endpoint does not advertise FDBG card operations")
+        yield transport, client, bridge, hello
+    finally:
+        stack.close()
+
+
+def _status_document(bridge):
+    status = bridge.status()
+    if status.get("protocol") != REQUIRED_PROTOCOL:
+        raise RuntimeError(f"FDBG v2 required, endpoint reports {status.get('protocol')}")
+    return status
+
+
+def _gate_or_none(bridge, feature_id):
+    try:
+        return bridge.gate_get(feature_id)
+    except (DebugBridgeError, ValueError):
+        return None
+
+
+def _download_fenestra(bridge, name, dest, stat, *, force=False):
+    if dest.is_symlink():
+        raise CardPtpError(f"refusing symlink destination: {dest}")
+    part = dest.with_name(dest.name + ".part")
+    if part.is_symlink():
+        raise CardPtpError(f"refusing symlink partial file: {part}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    size = int(stat["size"])
+    expected_sha = str(stat["sha256"]).lower()
+    if size > FS_MAX_FILE_BYTES:
+        raise CardPtpError("FENESTRA fallback object exceeds 16 MiB limit")
+    if dest.exists() and not force:
+        if dest.stat().st_size == size and _sha256_file(dest) == expected_sha:
+            return {"path": str(dest.resolve()), "bytes": size, "sha256": expected_sha,
+                    "resumed": False, "skipped": True, "mode": "existing"}
+    offset = part.stat().st_size if part.exists() else 0
+    if offset > size:
+        offset = 0
+    resumed = offset > 0
+    if offset == 0 and part.exists():
+        part.unlink()
+    digest = hashlib.sha256()
+    if offset:
+        with part.open("rb") as stream:
+            while True:
+                block = stream.read(1024 * 1024)
+                if not block:
+                    break
+                digest.update(block)
+    with part.open("ab" if resumed else "wb") as stream:
+        while offset < size:
+            block, total = bridge.card_read_range(name, offset, size - offset)
+            if total != size:
+                raise CardPtpError("FENESTRA read total changed")
+            if not block:
+                break
+            stream.write(block)
+            digest.update(block)
+            offset += len(block)
+    final_size = part.stat().st_size
+    if final_size != size:
+        raise CardPtpError(f"FENESTRA download size differs: {final_size} != {size}")
+    final_sha = digest.hexdigest()
+    if final_sha != expected_sha:
+        raise CardPtpError("FENESTRA download sha256 differs")
+    os.replace(part, dest)
+    return {"path": str(dest.resolve()), "bytes": final_size, "sha256": final_sha,
+            "resumed": resumed, "skipped": False, "mode": "debug_bridge"}
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        while True:
+            block = stream.read(1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def command_read_all(args):
+    output_root = Path(args.output)
+    output_root.mkdir(parents=True, exist_ok=True)
+    if output_root.is_symlink():
+        raise ValueError("output root must not be a symlink")
+    result = {
+        "ok": True,
+        "command": "read-all",
+        "output": str(output_root.resolve()),
+        "storages": [],
+        "files": [],
+        "fenestra": [],
+        "errors": [],
+        "verification": {"sha256_checked": True, "resume_supported": True},
+    }
+    prefix = args.path.replace("\\", "/").lstrip("/") if args.path else ""
+    downloaded = set()
+    with open_session(args, require_bridge=False) as (transport, client, bridge, hello):
+        reader = None
+        if not args.no_ptp:
+            if not hasattr(transport, "standard"):
+                result["errors"].append({"source": "ptp", "error": "transport lacks standard PTP reads"})
+            else:
+                reader = StandardCardReader(transport, chunk_size=args.chunk_size)
+                try:
+                    inventory = reader.inventory(include_folders=False)
+                    result["storages"] = inventory["storages"]
+                    result["errors"].extend(inventory["errors"])
+                except Exception as exc:
+                    inventory = {"entries": [], "errors": []}
+                    result["errors"].append({"source": "ptp_inventory", "error": str(exc)})
+                for entry in inventory["entries"]:
+                    path = entry["path"]
+                    if prefix and not (path == prefix or path.startswith(prefix + "/")):
+                        continue
+                    if path in downloaded:
+                        continue
+                    try:
+                        target = safe_output_path(output_root, path)
+                        expected_size = entry["size"] if entry["size"] > 0 else None
+                        item = reader.download(
+                            entry["handle"], target, expected_size=expected_size,
+                            force=args.force)
+                        item.update({
+                            "path": path,
+                            "source": "standard_ptp",
+                            "handle": entry["handle"],
+                            "format": entry["format"],
+                        })
+                        downloaded.add(path)
+                        result["files"].append(item)
+                    except Exception as exc:
+                        result["ok"] = False
+                        result["errors"].append({"path": path, "error": str(exc)})
+                        if args.fail_fast:
+                            break
+        if not args.no_fenestra and bridge is not None:
+            try:
+                status = bridge.status()
+                if status.get("protocol") != REQUIRED_PROTOCOL:
+                    raise DebugBridgeError(3, 31)
+                queue = [""]
+                seen_dirs = set()
+                entries = []
+                while queue:
+                    directory = queue.pop(0)
+                    if directory in seen_dirs:
+                        continue
+                    seen_dirs.add(directory)
+                    page = bridge.card_list(directory)
+                    for entry in page["entries"]:
+                        rel = entry["name"]
+                        if directory and not rel.startswith(directory + "/"):
+                            rel = directory + "/" + rel
+                        if entry["is_dir"]:
+                            if rel not in seen_dirs:
+                                queue.append(rel)
+                        else:
+                            entries.append({"name": rel, "size": entry["size"]})
+                for entry in sorted(entries, key=lambda row: row["name"]):
+                    name = entry["name"]
+                    logical = "FENESTRA/" + name
+                    if prefix and not (logical == prefix or logical.startswith(prefix + "/")):
+                        continue
+                    if logical in downloaded:
+                        continue
+                    try:
+                        stat = bridge.card_stat(name)
+                        if not stat["exists"]:
+                            continue
+                        target = safe_output_path(output_root, logical)
+                        item = _download_fenestra(bridge, name, target, stat, force=args.force)
+                        item.update({"path": logical, "source": "debug_bridge",
+                                     "name": name, "size": stat["size"],
+                                     "card_sha256": stat["sha256"]})
+                        downloaded.add(logical)
+                        result["fenestra"].append(item)
+                    except Exception as exc:
+                        result["ok"] = False
+                        result["errors"].append({"path": logical, "error": str(exc)})
+                        if args.fail_fast:
+                            break
+            except Exception as exc:
+                result["errors"].append({"source": "fenestra", "error": str(exc)})
+                if not args.no_ptp:
+                    result["ok"] = False
+        result["totals"] = {
+            "standard_files": len(result["files"]),
+            "fenestra_files": len(result["fenestra"]),
+            "bytes": sum(f["bytes"] for f in (*result["files"], *result["fenestra"])),
+            "errors": len(result["errors"]),
+        }
+    return result
+
+
+def _require_write(status):
+    if status.get("protocol") != REQUIRED_PROTOCOL:
+        raise RuntimeError("FDBG v2 required")
+    if not status.get("write_enabled"):
+        raise PermissionError(
+            "Card write permission is disabled. Enable Card write in the camera"
+            " Fenestra > System menu and ensure the debug bridge is attached."
+            " The host cannot enable this permission remotely.")
+
+
+def command_put(args):
+    source = Path(args.file)
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("input must be a regular, non-symlink file")
+    payload = source.read_bytes()
+    if len(payload) > FS_MAX_FILE_BYTES:
+        raise ValueError("file exceeds 16 MiB per-file limit")
+    validate_card_name(args.name)
+    with open_session(args) as (transport, client, bridge, hello):
+        status = _status_document(bridge)
+        _require_write(status)
+        before = bridge.card_stat(args.name)
+        written = bridge.card_write(args.name, payload)
+        after = bridge.card_stat(args.name)
+        expected = hashlib.sha256(payload).hexdigest()
+        if (not after["exists"] or after["size"] != len(payload) or
+                after["sha256"].lower() != expected):
+            try:
+                if before["exists"]:
+                    bridge.card_rollback(args.name)
+                else:
+                    bridge.card_delete(args.name)
+            except Exception:
+                pass
+            raise RuntimeError("post-write readback sha256 differs; automatic rollback attempted")
+        return {
+            "ok": True,
+            "command": "put",
+            "name": args.name,
+            "before": before,
+            "written": written,
+            "after": after,
+            "sha256": expected,
+            "atomic_replace": True,
+            "backup_created": bool(before["exists"]),
+        }
+
+
+def command_delete(args):
+    validate_card_name(args.name)
+    with open_session(args) as (transport, client, bridge, hello):
+        _require_write(_status_document(bridge))
+        return {"ok": True, "command": "delete",
+                "result": bridge.card_delete(args.name)}
+
+
+def command_rollback(args):
+    validate_card_name(args.name)
+    with open_session(args) as (transport, client, bridge, hello):
+        _require_write(_status_document(bridge))
+        return {"ok": True, "command": "rollback",
+                "result": bridge.card_rollback(args.name)}
+
+
+def command_list(args):
+    with open_session(args) as (transport, client, bridge, hello):
+        return {"ok": True, "command": "list",
+                "result": bridge.card_list(args.dir or "")}
+
+
+def command_backups(args):
+    with open_session(args) as (transport, client, bridge, hello):
+        return {"ok": True, "command": "backups",
+                "result": bridge.card_backups(args.name)}
+
+
+def command_audit(args):
+    with open_session(args) as (transport, client, bridge, hello):
+        return {"ok": True, "command": "audit", "result": bridge.card_audit()}
+
+
+def _doctor_checks(bridge, *, require_write=False):
+    checks = []
+    status = _status_document(bridge)
+
+    def add(name, passed, detail=None, hint=None):
+        row = {"name": name, "pass": bool(passed)}
+        if detail is not None:
+            row["detail"] = detail
+        if hint and not passed:
+            row["hint"] = hint
+        checks.append(row)
+
+    add("protocol_v2", status.get("protocol") == 2, status.get("protocol"))
+    add("preimage_ok", bool(status.get("preimage_ok")))
+    add("debug_enabled", bool(status.get("enabled")))
+    add("module_attached", bool(status.get("attached")),
+        hint="ensure debug_bridge.wlm is activated and the Fenestra master is on")
+    add("write_permission", bool(status.get("write_enabled")),
+        hint="Fenestra menu > System > Card write (default off, host cannot enable)")
+    gate_master = _gate_or_none(bridge, 0xFFFFFFFF)
+    gate_debug = _gate_or_none(bridge, BRIDGE_FEATURE_ID)
+    gate_write = _gate_or_none(bridge, CARD_WRITE_FEATURE_ID)
+    add("gate_master", bool(gate_master and gate_master.get("master_on")))
+    add("gate_debug_bridge", bool(gate_debug and gate_debug.get("armed")))
+    add("gate_card_write", bool(gate_write and gate_write.get("armed")),
+        hint="explicitly toggle Card write in the Fenestra menu")
+    add("limits", True, {
+        "per_file_bytes": FS_MAX_FILE_BYTES,
+        "fenestra_total_bytes": FS_MAX_TOTAL_BYTES,
+        "fs_chunk": FS_CHUNK,
+    })
+    optional = set() if require_write else {"write_permission", "gate_card_write"}
+    ok = all(c["pass"] for c in checks if c["name"] not in optional)
+    return {"ok": ok, "status": status, "checks": checks,
+            "flash_write_enabled": False, "nvm_write_enabled": False,
+            "firmware_write_enabled": False, "arbitrary_memory_write_enabled": False}
+
+
+def command_doctor(args):
+    with open_session(args) as (transport, client, bridge, hello):
+        report = _doctor_checks(bridge, require_write=args.require_write)
+        report["command"] = "doctor"
+        report["hello"] = hello
+        return report
+
+
+def _diagnose_data(bridge):
+    status = bridge.status()
+    diag = bridge.diag_read(dump=True)
+    logs = bridge.logs(after=0, count=8, all_records=True)
+    modules = bridge.modules()
+    audit = {"available": False}
+    try:
+        audit = bridge.card_audit(8192)
+        audit["available"] = True
+    except Exception as exc:
+        audit = {"available": False, "error": str(exc)}
+    return {"status": status, "diag": diag, "logs": logs,
+            "modules": modules, "audit": audit}
+
+
+def command_diagnose(args):
+    with open_session(args) as (transport, client, bridge, hello):
+        data = _diagnose_data(bridge)
+        data.update({"ok": bool(data["status"].get("preimage_ok")),
+                     "command": "diagnose"})
+        return data
+
+
+def _smoke_data(bridge, target="all", names=None):
+    status = _status_document(bridge)
+    tests = bridge.run_test(target)
+    modules = bridge.modules()
+    fingerprints = []
+    for name in names or []:
+        stat = bridge.card_stat(name)
+        fingerprints.append({"name": name, **stat})
+    logs = bridge.logs(after=0, count=8, all_records=True)
+    logs_tail = [row["text"] for row in logs["records"][-8:]]
+    faults = [row for row in modules["modules"]
+              if row["phase"] in (4, 5) or row["phase_name"] in ("fault",)]
+    failing = [row.get("file", row.get("module", "unknown"))
+               for row in tests["checks"] if not row["pass"]]
+    visible_log_errors = [
+        line for line in logs_tail
+        if any(word in line.lower() for word in ("fault", "panic", "integrity", "failed"))
+        and "failed" not in line.lower().replace("0 failed", "")
+    ]
+    ok = (bool(status.get("preimage_ok")) and bool(status.get("enabled")) and
+          bool(status.get("attached")) and tests["all_passed"] and
+          not faults and not failing)
+    return {
+        "ok": ok,
+        "command": "smoke",
+        "status": status,
+        "tests": tests,
+        "modules": modules,
+        "faults": faults,
+        "card_files": fingerprints,
+        "logs_tail": logs_tail,
+        "log_errors": visible_log_errors,
+    }
+
+
+def command_smoke(args):
+    with open_session(args) as (transport, client, bridge, hello):
+        return _smoke_data(bridge, args.target or "all", args.name or [])
+
+
+def _parse_items(args):
+    items = []
+    for spec in args.item or []:
+        if "=" not in spec:
+            raise ValueError("--item expects NAME=LOCAL_PATH")
+        name, local = spec.split("=", 1)
+        items.append((name.strip(), Path(local)))
+    for local in args.file or []:
+        path = Path(local)
+        items.append((path.name, path))
+    if not items:
+        raise ValueError("deploy requires at least one --item NAME=LOCAL or --file LOCAL")
+    normalized = []
+    seen = set()
+    total_bytes = 0
+    for name, local in items:
+        validate_card_name(name)
+        if name.upper() in seen:
+            raise ValueError(f"duplicate deploy target: {name}")
+        seen.add(name.upper())
+        if local.is_symlink() or not local.is_file():
+            raise ValueError(f"deploy input must be a regular non-symlink file: {local}")
+        payload = local.read_bytes()
+        if len(payload) > FS_MAX_FILE_BYTES:
+            raise ValueError(f"deploy input exceeds per-file limit: {local}")
+        total_bytes += len(payload)
+        normalized.append((name, local, payload))
+    if total_bytes > FS_MAX_TOTAL_BYTES:
+        raise ValueError("deploy inputs exceed Fenestra total limit")
+    return normalized
+
+
+def _auto_rollback(bridge, deployed):
+    rolled = []
+    for item in reversed(deployed):
+        name = item["name"]
+        try:
+            if item.get("existed_before"):
+                result = bridge.card_rollback(name)
+                rolled.append({"name": name, "action": "rollback", "result": result})
+            else:
+                result = bridge.card_delete(name)
+                rolled.append({"name": name, "action": "delete", "result": result})
+        except Exception as exc:
+            rolled.append({"name": name, "action": "rollback", "error": str(exc)})
+    return rolled
+
+
+def _deploy_upload(bridge, items, state_path):
+    status = _status_document(bridge)
+    _require_write(status)
+    state = {
+        "ok": True,
+        "command": "deploy",
+        "phase": "uploading",
+        "reload": {
+            "required": True,
+            "mode": "manual_power_cycle",
+            "hot_reload_safe": False,
+            "reason": (
+                "No preimage-verified safe WLM/config hot-reload API exists on Z6III C2.01. "
+                "The card loader and Fenestra module loader run at boot; power-cycle the "
+                "camera with the USB cable reconnected, then run conclude to verify or roll back."
+            ),
+        },
+        "items": [],
+        "status_before": status,
+        "timestamp": int(time.time()),
+    }
+    deployed = []
+    try:
+        for name, _local, payload in items:
+            before = bridge.card_stat(name)
+            written = bridge.card_write(name, payload)
+            expected = hashlib.sha256(payload).hexdigest()
+            after = bridge.card_stat(name)
+            if (not after["exists"] or after["size"] != len(payload) or
+                    after["sha256"].lower() != expected):
+                raise RuntimeError(f"readback mismatch after deploying {name}")
+            record = {
+                "name": name,
+                "bytes": len(payload),
+                "sha256": expected,
+                "existed_before": bool(before["exists"]),
+                "sha256_before": before["sha256"] if before["exists"] else None,
+                "size_before": before["size"] if before["exists"] else 0,
+                "written": written,
+                "after": after,
+            }
+            deployed.append(record)
+            state["items"].append(record)
+    except Exception as exc:
+        rollback = _auto_rollback(bridge, deployed)
+        state.update({"ok": False, "phase": "rolled_back",
+                      "error": str(exc), "rollback": rollback})
+        _write_json(state_path, state)
+        return state
+    state["phase"] = "awaiting_manual_restart"
+    state["restart_instruction"] = (
+        "Power-cycle the camera (or safe soft restart via the body), reconnect USB, then run: "
+        f"python -B host/fenestra_devtools.py conclude --state {state_path or '<state.json>'}"
+    )
+    _write_json(state_path, state)
+    return state
+
+
+def _evaluate_post_restart(bridge, state):
+    names = [item["name"] for item in state["items"]]
+    doctor = _doctor_checks(bridge, require_write=True)
+    smoke = _smoke_data(bridge, "all", names)
+    diagnose = _diagnose_data(bridge)
+    fingerprint_ok = True
+    for item, actual in zip(state["items"], smoke["card_files"]):
+        if (not actual["exists"] or actual["size"] != item["bytes"] or
+                actual["sha256"].lower() != item["sha256"]):
+            fingerprint_ok = False
+    ok = bool(doctor["ok"] and smoke["ok"] and fingerprint_ok)
+    return {"ok": ok, "doctor": doctor, "smoke": smoke, "diagnose": diagnose,
+            "fingerprint_ok": fingerprint_ok}
+
+
+def _conclude_state(bridge, state):
+    checked = _evaluate_post_restart(bridge, state)
+    if checked["ok"]:
+        state.update({"ok": True, "phase": "verified"})
+        state["post_restart"] = checked
+        return state
+    rollback = _auto_rollback(bridge, state["items"])
+    state.update({"ok": False, "phase": "rolled_back",
+                  "rollback": rollback, "post_restart": checked})
+    return state
+
+
+def command_deploy(args):
+    items = _parse_items(args)
+    state_path = Path(args.state) if args.state else None
+    with open_session(args) as (transport, client, bridge, hello):
+        state = _deploy_upload(bridge, items, state_path)
+        if not state["ok"] or args.wait_reconnect <= 0:
+            state["wait_reconnect"] = args.wait_reconnect
+            return state
+    # Camera must restart while the host waits for USB to come back.
+    deadline = time.monotonic() + args.wait_reconnect
+    last_error = "USB endpoint not reconnected"
+    while time.monotonic() < deadline:
+        time.sleep(1.0)
+        try:
+            with open_session(args) as (transport, client, bridge, hello):
+                state = _conclude_state(bridge, state)
+            _write_json(state_path, state)
+            return state
+        except Exception as exc:
+            last_error = str(exc)
+    state["phase"] = "awaiting_manual_restart"
+    state["wait_reconnect_error"] = last_error
+    _write_json(state_path, state)
+    return state
+
+
+def command_conclude(args):
+    if not args.state:
+        raise ValueError("conclude requires --state FILE from deploy")
+    state = _read_json(args.state)
+    if state.get("phase") != "awaiting_manual_restart":
+        if state.get("phase") in ("rolled_back", "verified"):
+            return {"ok": state.get("ok", False), "command": "conclude",
+                    "phase": state["phase"], "already_concluded": True,
+                    "state": state}
+        raise ValueError(f"unexpected deploy state phase: {state.get('phase')!r}")
+    with open_session(args) as (transport, client, bridge, hello):
+        state = _conclude_state(bridge, state)
+    _write_json(args.state, state)
+    return state
+
+
+def command_rollback_state(args):
+    if args.state:
+        state = _read_json(args.state)
+        with open_session(args) as (transport, client, bridge, hello):
+            _require_write(_status_document(bridge))
+            result = _auto_rollback(bridge, state.get("items", []))
+            state.update({"ok": True, "phase": "rolled_back", "rollback": result})
+        _write_json(args.state, state)
+        return {"ok": True, "command": "rollback-state", "state": state}
+    return command_rollback(args)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--usbip", help="QEMU/USB-IP server (host:port or unix:path)")
+    parser.add_argument("--serial")
+    parser.add_argument("--device-index", type=int)
+    parser.add_argument("--detach-kernel-driver", action="store_true")
+    parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument("--debug", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    read_all = sub.add_parser("read-all", help="inventory and download every card file")
+    read_all.add_argument("--output", type=Path, required=True)
+    read_all.add_argument("--path", help="only objects whose relative path starts with PREFIX")
+    read_all.add_argument("--force", action="store_true", help="re-download even if final exists")
+    read_all.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK)
+    read_all.add_argument("--no-ptp", action="store_true")
+    read_all.add_argument("--no-fenestra", action="store_true")
+    read_all.add_argument("--fail-fast", action="store_true")
+
+    put = sub.add_parser("put", help="atomically write one file under A:\\FENESTRA\\")
+    put.add_argument("--name", required=True)
+    put.add_argument("--file", type=Path, required=True)
+
+    delete = sub.add_parser("delete", help="backup and delete one Fenestra file")
+    delete.add_argument("--name", required=True)
+
+    rollback = sub.add_parser("rollback", help="restore the latest backup of one file")
+    rollback.add_argument("--name")
+    rollback.add_argument("--state")
+
+    listing = sub.add_parser("list", help="list A:\\FENESTRA directory (read-only PTP-like)")
+    listing.add_argument("--dir", default="")
+
+    backups = sub.add_parser("backups", help="list Fenestra backups")
+    backups.add_argument("--name")
+
+    sub.add_parser("audit", help="read the card audit log")
+
+    doctor = sub.add_parser("doctor", help="check bridge, gate, permissions and limits")
+    doctor.add_argument("--require-write", action="store_true")
+
+    sub.add_parser("diagnose", help="dump DIAG.TXT and read logs/modules/audit")
+
+    smoke = sub.add_parser("smoke", help="run module health smoke and card fingerprint check")
+    smoke.add_argument("--target", default="all")
+    smoke.add_argument("--name", action="append")
+
+    deploy = sub.add_parser("deploy", help="guarded multi-file deploy with backup and rollback state")
+    deploy.add_argument("--item", action="append", metavar="NAME=LOCAL")
+    deploy.add_argument("--file", action="append", type=Path)
+    deploy.add_argument("--state", type=Path)
+    deploy.add_argument("--wait-reconnect", type=float, default=0.0,
+                        help="seconds to wait for the camera to reconnect after manual restart")
+
+    conclude = sub.add_parser("conclude", help="post-restart verify or automatic rollback")
+    conclude.add_argument("--state", type=Path, required=True)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handlers = {
+        "read-all": command_read_all,
+        "put": command_put,
+        "delete": command_delete,
+        "rollback": command_rollback_state,
+        "list": command_list,
+        "backups": command_backups,
+        "audit": command_audit,
+        "doctor": command_doctor,
+        "diagnose": command_diagnose,
+        "smoke": command_smoke,
+        "deploy": command_deploy,
+        "conclude": command_conclude,
+    }
+    try:
+        document = handlers[args.command](args)
+        if isinstance(document, dict):
+            document.setdefault("command", args.command)
+            document.setdefault("flash_write_enabled", False)
+            document.setdefault("nvm_write_enabled", False)
+            document.setdefault("firmware_write_enabled", False)
+            document.setdefault("arbitrary_memory_write_enabled", False)
+        code = 0 if not isinstance(document, dict) or document.get("ok", True) else 2
+        if isinstance(document, dict) and document.get("phase") == "awaiting_manual_restart":
+            code = 2
+    except Exception as exc:
+        error = {"type": type(exc).__name__, "message": str(exc)}
+        if isinstance(exc, (DebugBridgeError, PtpError)):
+            error["status"] = exc.status if hasattr(exc, "status") else exc.code
+        document = {"ok": False, "command": args.command, "error": error,
+                    "flash_write_enabled": False, "nvm_write_enabled": False,
+                    "firmware_write_enabled": False,
+                    "arbitrary_memory_write_enabled": False}
+        if args.debug:
+            import traceback
+            error["traceback"] = traceback.format_exc()
+        code = 1
+    print(json.dumps(document, indent=2, ensure_ascii=False))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

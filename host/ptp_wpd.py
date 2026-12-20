@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 import uuid
 from ptp_contract import MAX_FRAME,check_profile,identify,nikon_interface,validate_transfer
+from fenestra_card_ptp import MAX_STANDARD_OBJECT, STANDARD_READ_OPS
 
 ROOT=Path(__file__).resolve().parents[1]
 COMMON='{F0422A9C-5DC8-4440-B5BD-5DF28835658A}'
@@ -381,9 +382,9 @@ class WpdPtp:
         v.SetUnsignedIntegerValue(c.byref(self.key(1002,COMMON)),id)
         return v
 
-    def operation(self,id,opcode,params):
-        if opcode not in (0x95e0,0x95e1,0x95e2,0x95e3) or len(params)>5 or any(not 0<=n<1<<32 for n in params):
-            raise ValueError('only bounded Fenestra PTP operations permitted')
+    def _mtp_request(self,id,opcode,params):
+        if len(params)>5 or any(type(n) is not int or not 0<=n<1<<32 for n in params):
+            raise ValueError('bounded MTP parameters required')
         v=self.command(id)
         v.SetUnsignedIntegerValue(c.byref(self.key(1001)),opcode)
         collection=self.client.CreateObject(self.types.PortableDevicePropVariantCollection,
@@ -395,6 +396,11 @@ class WpdPtp:
             collection.Add(c.byref(variant))
         v.SetIPortableDevicePropVariantCollectionValue(c.byref(self.key(1002)),collection)
         return v
+
+    def operation(self,id,opcode,params):
+        if opcode not in (0x95e0,0x95e1,0x95e2,0x95e3):
+            raise ValueError('only bounded Fenestra PTP operations permitted')
+        return self._mtp_request(id, opcode, params)
 
     @staticmethod
     def select_match(matches,*,serial=None,device_index=None):
@@ -502,3 +508,43 @@ class WpdPtp:
 
     def read(self,opcode,params,maximum):return self.transfer(opcode,params,None,maximum)
     def write(self,opcode,params,payload):self.transfer(opcode,params,payload,0)
+
+    def standard(self,opcode,params=(),payload=None,maximum=4096):
+        if opcode not in STANDARD_READ_OPS or payload is not None:
+            raise ValueError('only bounded standard PTP read operations permitted')
+        if type(maximum) is not int or not 1<=maximum<=MAX_STANDARD_OBJECT:
+            raise ValueError('standard PTP read maximum differs')
+        if self.device is None:raise RuntimeError('WPD not open')
+        if len(params)>5 or any(type(n) is not int or not 0<=n<1<<32 for n in params):
+            raise ValueError('bounded MTP parameters required')
+        start=self._mtp_request(13,opcode,tuple(params))
+        result=self.send(start)
+        context=result.GetStringValue(c.byref(self.key(1006)))
+        output=bytearray();failed=False
+        try:
+            self.check_response(result)
+            total=result.GetUnsignedLargeIntegerValue(c.byref(self.key(1007)))
+            if total>maximum:raise ValueError('unexpected standard PTP transfer size')
+            offset=0
+            while offset<total:
+                n=min(65536,total-offset)
+                v=self.context_command(15,context)
+                v.SetUnsignedIntegerValue(c.byref(self.key(1008)),n)
+                raw=(c.c_ubyte*n)()
+                v.SetBufferValue(c.byref(self.key(1012)),raw,n)
+                part=self.send(v)
+                transferred=part.GetUnsignedIntegerValue(c.byref(self.key(1009)))
+                if not 0<transferred<=n:raise ValueError('invalid WPD transfer progress')
+                pointer,count=part.GetBufferValue(c.byref(self.key(1012)))
+                try:
+                    if count!=transferred:raise ValueError('WPD buffer count differs')
+                    output.extend(c.string_at(pointer,count))
+                finally:self.free(pointer)
+                offset+=transferred
+        except BaseException:
+            failed=True;raise
+        finally:
+            try:self.check_response(self.send(self.context_command(17,context)),required=True)
+            except Exception:
+                if not failed:raise
+        return bytes(output)

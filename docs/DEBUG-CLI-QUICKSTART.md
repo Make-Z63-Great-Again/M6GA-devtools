@@ -21,8 +21,8 @@ z63dbg status
 | `modules [--page-size N]` | `N=1..8`，默认 8 | `total,modules[]`；项含 `index,file,sha256,phase,phase_name,entered,ui_puts,bytes` | 找 `debug_bridge.wlm`（FAT32 包为 `debug_br.wlm`）；正常为 `phase_name=active`,`entered=true` |
 | `logs [--after N] [--count N] [--all]` | `count=1..8`，默认 8；`after` 是排他游标 | `after,last_sequence,dropped,records[]`；项含 `sequence,time_ms,level,text` | `--all` 读 16 条环形缓存；`dropped>0` 表示旧记录已覆盖 |
 | `menu` | — | `installed,rows,catalog_state,page_identity,descriptor` | B 包 `installed=true,rows=51` |
-| `gate-get [--feature F]` | `F=master`（默认）或 `0..23` | `feature_id,master_on,armed,visible,persisted` | master 时 `armed`=armed 位图、`visible`=失败位图、`persisted`=条目数；正常 `master_on=true,visible=0`；隐藏 RAW 项 13 通常 `armed=false,visible=false` |
-| `gate-set [--feature F] --state on\|off [--persist]` | **写操作** | 同上 | 不加 `--persist` 仅易失；加 `--persist` 写 `A:\FENESTRA\GATE.CFG`；关 master 会撤销调试端点 |
+| `gate-get [--feature F]` | `F=master` (default) or `1..31` | `feature_id,master_on,armed,visible,persisted` | Card write uses feature ID 31. The host cannot enable it remotely. |
+| `gate-set [--feature F] --state on\|off [--persist]` | **write**. `F=master` or `1..23` | same fields | Without `--persist` the change is volatile. With it, write `A:\FENESTRA\GATE.CFG`. |
 | `diag-read [--dump] [--max-bytes N]` | 默认 65,536，最大 16 MiB | `dumped,total_bytes,bytes,crc32,sha256,text` | 无 `--dump` 只读 `DIAG.TXT`；`--dump` 会先写卡，仅批准后 |
 | `flag-clear [--backup]` | **写操作** | `existed,backed_up,cleared` | 删除 `B_236BBD.FLG`；`--backup` 先写 `.BAK`；首轮禁止 |
 | `card-stat --name NAME` | 必填 | `name,path,exists,size,flags,crc32,sha256` | 只查 `A:\FENESTRA\` |
@@ -79,7 +79,7 @@ port_state!=0; progress_seq>0
 | `integrity(4)` / `bounds(6)` / `stale(7)` | 文件/协议/范围不匹配或请求过期；断开重连并停写，绝不盲重试非幂等命令 |
 | `menu.rows!=51`、`installed=false`、黑屏/取景异常/菜单消失 | 停测，保留画面与完整输出；能正常关机时关机，完全断电后移除测试卡 |
 | `card-get --output` 报已存在 | 换一个新的输出路径；工具不会覆盖旧文件 |
-| `--feature` 报范围错 | 只接受 `master` 或 `0..23`；不要改未授权的 13 |
+| `--feature` range errors | `gate-get` accepts `master` or `1..31`. `gate-set` remains limited to `master` or `1..23`. Card write is feature 31. |
 | `diag-read` 无内容/`not_ready` | 卡未挂载或 `DIAG.TXT` 不存在；`--dump` 会写卡，仅在批准后 |
 | `ui-goto.accepted=false` 或画面未变 | 页面不可用/被门控；必须以 `ui_goto_confirmed=true` 且相机画面确实变化为准 |
 | `preimage_ok=false` | fail-closed；停止所有操作，不得继续绕过 |

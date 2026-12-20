@@ -1,0 +1,621 @@
+"""Host regressions for fenestra-devtools read-all/write/rollback/deploy."""
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import unittest.mock
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "host"))
+
+import fenestra_devtools as devtools
+from fenestra_card_ptp import (
+    CardPtpError, StandardCardReader, parse_object_info, parse_ptp_string,
+    parse_storage_info, safe_output_path,
+)
+from ptp_client import Client, PtpError
+import z63_debug_cli as cli
+import ptp_wpd
+
+
+def ptp_string(text):
+    return bytes([len(text) + 1]) + text.encode("utf-16-le") + b"\0\0"
+
+
+def object_info(storage, fmt, size, name, parent=0, association=0):
+    fixed = struct.pack(
+        "<IHHIH7IHII", storage, fmt, 0, size, 0, 0, 0, 0,
+        0, 0, 0, parent, association, 0, 0)
+    return fixed + ptp_string(name) + ptp_string("") + ptp_string("") + ptp_string("")
+
+
+def storage_info(description="Card", label="NIKON", capacity=64 * 1024 * 1024,
+                 free=32 * 1024 * 1024):
+    return (struct.pack("<HHHQQI", 4, 2, 0, capacity, free, 100) +
+            ptp_string(description) + ptp_string(label))
+
+
+class FakeStandardTransport:
+    def __init__(self):
+        self.storage = 0x10001
+        self.data = {
+            1: (object_info(0, 0x3001, 0, "DCIM", 0, 1), b""),
+            2: (object_info(0, 0x3001, 0, "100NCZ63", 1, 1), b""),
+            10: (object_info(self.storage, 0x000D, 12000, "DSC_0001.NEF", 2), bytes(
+                (i * 7) & 0xff for i in range(12000))),
+            11: (object_info(self.storage, 0x8000, 7000, "EDIT.MOV", 2), bytes(
+                (i * 13) & 0xff for i in range(7000))),
+            12: (object_info(self.storage, 0x3004, 0, "EMPTY.TXT", 2), b""),
+        }
+        self.handles = [1, 2, 10, 11, 12]
+        self.partial_supported = True
+        self.unsupported_partial = False
+        self.calls = []
+        self.partial_max = None
+        self.visibility = set(self.handles)
+
+    def standard(self, opcode, params=(), payload=None, maximum=4096):
+        self.calls.append((opcode, tuple(params), maximum))
+        if payload is not None:
+            raise AssertionError("standard read accepted a payload")
+        if opcode == 0x1004:
+            return struct.pack("<II", 1, self.storage)
+        if opcode == 0x1005:
+            return storage_info()
+        if opcode == 0x1007:
+            storage, parent, _ = params
+            if storage != self.storage:
+                return struct.pack("<I", 0)
+            if parent:
+                handles = [h for h in self.handles
+                           if h in self.visibility and
+                           struct.unpack_from("<I", self.data[h][0], 38)[0] == parent]
+            else:
+                handles = [h for h in self.handles if h in self.visibility]
+            return struct.pack("<I", len(handles)) + (
+                struct.pack(f"<{len(handles)}I", *handles) if handles else b"")
+        if opcode == 0x1008:
+            handle = params[0]
+            if handle not in self.visibility or handle not in self.data:
+                raise PtpError(0x2009)
+            return self.data[handle][0]
+        if opcode == 0x101B:
+            if self.unsupported_partial:
+                raise PtpError(0x2005)
+            handle, offset, count = params
+            if handle not in self.visibility:
+                raise PtpError(0x2009)
+            blob = self.data[handle][1]
+            self.partial_max = count
+            return blob[offset:offset + count]
+        if opcode == 0x1009:
+            handle = params[0]
+            if handle not in self.visibility:
+                raise PtpError(0x2009)
+            return self.data[handle][1]
+        raise PtpError(0x2005)
+
+
+class FakeBridge:
+    def __init__(self):
+        self.protocol_version = 2
+        self.write_enabled = True
+        self.files = {"GATE.CFG": b"old-gate", "PORTS/P_236BBD.BIN": b"port-bytes"}
+        self.backups = {}
+        self.audit = []
+        self.recording = False
+        self.no_space = False
+        self.fail_smoke = False
+        self.fail_chunk = False
+        self.bad_commit_readback = False
+        self.logs_text = []
+        self.diag_text = "FENESTRA_DIAG v1\nmaster=1\n"
+
+    def status(self):
+        return {
+            "protocol": 2, "read_only": False, "write_enabled": self.write_enabled,
+            "enabled": True, "attached": True, "preimage_ok": True,
+            "modules": {"total": 1, "active": 1}, "logs": {"cached": 0, "dropped": 0},
+        }
+
+    def gate_get(self, feature_id):
+        master = feature_id == 0xFFFFFFFF
+        return {
+            "feature_id": feature_id,
+            "master_on": True,
+            "armed": True if master or feature_id == 24 else
+                     (feature_id == 31 and self.write_enabled),
+            "visible": True,
+            "persisted": True,
+        }
+
+    def card_list(self, dir_name=""):
+        entries = []
+        prefix = dir_name + "/" if dir_name else ""
+        for name, blob in sorted(self.files.items()):
+            if not name.startswith(prefix):
+                continue
+            rest = name[len(prefix):]
+            if "/" in rest and not dir_name:
+                entries.append({"name": prefix + rest.split("/", 1)[0],
+                                "size": 0, "is_dir": True, "is_backup": False})
+            elif "/" not in rest:
+                entries.append({"name": name, "size": len(blob),
+                                "is_dir": False, "is_backup": False})
+        unique = {e["name"]: e for e in entries}
+        return {"dir": dir_name, "total": len(unique), "entries": list(unique.values())}
+
+    def card_stat(self, name):
+        blob = self.files.get(name)
+        return {
+            "name": name,
+            "path": f"A:\\FENESTRA\\{name}",
+            "exists": blob is not None,
+            "size": len(blob) if blob is not None else 0,
+            "crc32": f"0x{zlib.crc32(blob or b'') & 0xFFFFFFFF:08x}",
+            "sha256": hashlib.sha256(blob or b"").hexdigest(),
+        }
+
+    def card_read_range(self, name, offset=0, max_bytes=cli.FS_MAX_FILE_BYTES):
+        blob = self.files[name]
+        end = min(len(blob), offset + max_bytes)
+        return blob[offset:end], len(blob)
+
+    def card_write(self, name, payload):
+        cli.validate_card_name(name)
+        if not self.write_enabled:
+            raise cli.DebugBridgeError(5, cli.FS_WRITE_BEGIN)
+        if self.recording:
+            raise cli.DebugBridgeError(2, cli.FS_WRITE_BEGIN)
+        if self.no_space:
+            raise cli.DebugBridgeError(9, cli.FS_WRITE_BEGIN)
+        if self.fail_chunk:
+            raise cli.DebugBridgeError(4, cli.FS_WRITE_CHUNK)
+        if self.bad_commit_readback:
+            raise ValueError("debug fs commit readback verification failed")
+        old = self.files.get(name)
+        if old is not None:
+            self.backups.setdefault(name, []).append(old)
+        self.files[name] = bytes(payload)
+        self.audit.append(f"write {name} {len(payload)}")
+        stat = self.card_stat(name)
+        return {"name": name, "path": f"A:\\FENESTRA\\{name}", "exists": True,
+                "size": stat["size"], "crc32": stat["crc32"], "sha256": stat["sha256"]}
+
+    def card_delete(self, name):
+        cli.validate_card_name(name)
+        if not self.write_enabled:
+            raise cli.DebugBridgeError(5, cli.FS_DELETE)
+        if self.recording:
+            raise cli.DebugBridgeError(2, cli.FS_DELETE)
+        old = self.files.pop(name, None)
+        if old is None:
+            return {"name": name, "existed": False, "backed_up": False, "removed": False}
+        self.backups.setdefault(name, []).append(old)
+        self.audit.append(f"delete {name}")
+        return {"name": name, "existed": True, "backed_up": True, "removed": True}
+
+    def card_rollback(self, name):
+        cli.validate_card_name(name)
+        if not self.write_enabled:
+            raise cli.DebugBridgeError(5, cli.FS_ROLLBACK)
+        if self.recording:
+            raise cli.DebugBridgeError(2, cli.FS_ROLLBACK)
+        stack = self.backups.get(name)
+        if not stack:
+            raise cli.DebugBridgeError(12, cli.FS_ROLLBACK)
+        blob = stack[-1]
+        self.files[name] = blob
+        self.audit.append(f"rollback {name}")
+        stat = self.card_stat(name)
+        return {"name": name, "exists": True, "size": stat["size"],
+                "crc32": stat["crc32"], "sha256": stat["sha256"]}
+
+    def card_backups(self, name=None):
+        rows = []
+        for target, stack in self.backups.items():
+            if name and target.lower() != name.lower():
+                continue
+            for index, blob in enumerate(stack, 1):
+                rows.append({"target": target, "sequence": index, "flags": 0,
+                             "size": len(blob)})
+        rows.sort(key=lambda row: (row["target"], -row["sequence"]))
+        return {"filter": name or "", "total": len(rows), "backups": rows}
+
+    def card_audit(self, max_bytes=65536):
+        text = ("\n".join(self.audit) + "\n").encode()
+        return {"total_bytes": len(text), "bytes": len(text),
+                "sha256": hashlib.sha256(text).hexdigest(),
+                "text": text.decode()}
+
+    def diag_read(self, dump=False):
+        return {"dumped": {"dumped": dump, "total_bytes": len(self.diag_text)},
+                "total_bytes": len(self.diag_text), "bytes": len(self.diag_text),
+                "text": self.diag_text}
+
+    def logs(self, after=0, count=8, all_records=False):
+        return {"after": after, "last_sequence": len(self.logs_text), "dropped": 0,
+                "records": [{"sequence": i + 1, "text": text}
+                            for i, text in enumerate(self.logs_text)]}
+
+    def modules(self):
+        phase = 4 if self.fail_smoke else 1
+        return {"total": 1, "modules": [{
+            "index": 0, "file": "debug_bridge.wlm", "phase": phase,
+            "phase_name": "fault" if self.fail_smoke else "active",
+            "entered": True, "ui_puts": 0, "bytes": 100,
+        }]}
+
+    def run_test(self, target="all"):
+        failed = 1 if self.fail_smoke else 0
+        return {"target": target, "kind": "module_health_smoke", "total": 1,
+                "passed": 1 - failed, "failed": failed, "all_passed": failed == 0,
+                "checks": [{"index": 0, "module": "debug_bridge.wlm",
+                            "pass": not self.fail_smoke, "result": 8 if self.fail_smoke else 0}]}
+
+
+class FakeSession:
+    def __init__(self, bridge, transport=None):
+        self.bridge = bridge
+        self.transport = transport
+
+    @contextlib.contextmanager
+    def open(self, args, require_bridge=True):
+        self.bridge.protocol_version = getattr(self.bridge, "protocol_version", 2)
+        yield self.transport, None, self.bridge, {
+            "protocol": 2, "firmware": "C 2.01", "payload_limit": 1024,
+            "capabilities": 515,
+        }
+
+
+class StandardPtpTests(unittest.TestCase):
+    def test_object_info_and_string_bounds(self):
+        raw = object_info(1, 0x000D, 1234, "DSC_0001.NEF", 2)
+        parsed = parse_object_info(raw)
+        self.assertEqual(parsed["size"], 1234)
+        self.assertEqual(parsed["filename"], "DSC_0001.NEF")
+        self.assertEqual(parsed["parent"], 2)
+        for bad in (raw[:-1], raw + b"\0", b"\0" * 20):
+            with self.assertRaises(CardPtpError):
+                parse_object_info(bad)
+        with self.assertRaises(CardPtpError):
+            parse_ptp_string(b"\x02A\0", 0)
+        with self.assertRaises(CardPtpError):
+            parse_storage_info(storage_info()[:-1])
+
+    def test_inventory_rebuilds_folder_paths_and_handles_bad_names(self):
+        transport = FakeStandardTransport()
+        reader = StandardCardReader(transport)
+        inventory = reader.inventory(include_folders=False)
+        paths = {row["path"]: row for row in inventory["entries"]}
+        self.assertIn("DCIM/100NCZ63/DSC_0001.NEF", paths)
+        self.assertIn("DCIM/100NCZ63/EDIT.MOV", paths)
+        self.assertIn("DCIM/100NCZ63/EMPTY.TXT", paths)
+        self.assertEqual(inventory["storages"][0]["free_bytes"], 32 * 1024 * 1024)
+        # Traversal names are rejected and reported, never downloaded.
+        transport.data[13] = (
+            object_info(transport.storage, 0x000D, 10, "../escape.NEF", 2),
+            b"x" * 10)
+        transport.handles.append(13)
+        transport.visibility.add(13)
+        inventory = reader.inventory(include_folders=False)
+        self.assertTrue(any("unsafe" in err["error"] for err in inventory["errors"]))
+        self.assertFalse(any("escape" in row["path"] for row in inventory["entries"]))
+        self.assertIsNone(parse_ptp_string(b"\0", 0)[0] or None)
+
+    def test_download_partial_chunks_resume_and_sha256(self):
+        transport = FakeStandardTransport()
+        blob = transport.data[10][1]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "DCIM" / "100NCZ63" / "DSC_0001.NEF"
+            reader = StandardCardReader(transport, chunk_size=4096)
+            result = reader.download(10, target, expected_size=len(blob),
+                                     expected_sha256=hashlib.sha256(blob).hexdigest())
+            self.assertEqual(target.read_bytes(), blob)
+            self.assertFalse(result["resumed"])
+            self.assertEqual(result["sha256"], hashlib.sha256(blob).hexdigest())
+            partial_calls = [c for c in transport.calls if c[0] == 0x101B]
+            self.assertGreaterEqual(len(partial_calls), 3)
+            self.assertEqual(partial_calls[0][1][1], 0)
+            self.assertEqual(partial_calls[1][1][1], 4096)
+            # Interrupted download resumes from .part offset and still verifies SHA.
+            target.unlink()
+            part = target.with_name(target.name + ".part")
+            part.write_bytes(blob[:5000])
+            transport.calls.clear()
+            resumed = reader.download(10, target, expected_size=len(blob),
+                                      expected_sha256=hashlib.sha256(blob).hexdigest())
+            self.assertTrue(resumed["resumed"])
+            self.assertEqual(transport.calls[0][1][1], 5000)
+            self.assertEqual(target.read_bytes(), blob)
+
+    def test_download_integrity_whole_fallback_and_bounds(self):
+        transport = FakeStandardTransport()
+        blob = transport.data[11][1]
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "EDIT.MOV"
+            reader = StandardCardReader(transport, chunk_size=4096)
+            with self.assertRaises(CardPtpError):
+                reader.download(11, target, expected_size=len(blob),
+                                expected_sha256="00" * 32)
+            self.assertFalse(target.exists())
+            transport.unsupported_partial = True
+            transport.calls.clear()
+            result = reader.download(11, target, expected_size=len(blob),
+                                     expected_sha256=hashlib.sha256(blob).hexdigest())
+            self.assertEqual(result["mode"], "whole")
+            self.assertIn(0x1009, [c[0] for c in transport.calls])
+            self.assertEqual(target.read_bytes(), blob)
+            with self.assertRaises(CardPtpError):
+                reader.download(10, Path(temporary) / "short.NEF", expected_size=999999)
+            with self.assertRaises(CardPtpError):
+                safe_output_path(temporary, "../escape")
+
+
+class CardFsHostTests(unittest.TestCase):
+    def test_camera_card_fs_whitelist_checksum_space_rollback_recording(self):
+        required = (
+            ROOT / "src" / "z63_debug_card_fs.c",
+            ROOT / "src" / "z63_debug_protocol.c",
+            ROOT / "src" / "sha256.c",
+            ROOT / "src" / "memory.c",
+            ROOT / "tests" / "z63_card_fs_fixture.c",
+        )
+        if not all(path.is_file() for path in required):
+            self.skipTest("fenestra-z6iii C sources are not part of the devtools checkout")
+        compiler = shutil.which("clang") or shutil.which("gcc")
+        if not compiler:
+            self.skipTest("host C compiler required")
+        build = ROOT / "build"
+        build.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="card-fs-", dir=build) as temporary:
+            binary = Path(temporary) / "fixture.exe"
+            command = [
+                compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                "-Wconversion", "-Wshadow", "-I", str(ROOT / "include"),
+                str(ROOT / "src" / "z63_debug_card_fs.c"),
+                str(ROOT / "src" / "z63_debug_protocol.c"),
+                str(ROOT / "src" / "sha256.c"),
+                str(ROOT / "src" / "memory.c"),
+                str(ROOT / "tests" / "z63_card_fs_fixture.c"),
+                "-o", str(binary),
+            ]
+            built = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+            self.assertIn("Z63_CARD_FS_OK", ran.stdout)
+
+
+class DevtoolsCliTests(unittest.TestCase):
+    def test_wpd_has_bounded_standard_mtp_builder(self):
+        self.assertTrue(callable(getattr(ptp_wpd.WpdPtp, "_mtp_request", None)))
+
+    def test_doctor_requires_write_only_when_requested(self):
+        bridge = FakeBridge()
+        bridge.write_enabled = False
+        session = FakeSession(bridge)
+        with unittest.mock.patch.object(devtools, "open_session", session.open):
+            read_only = devtools._doctor_checks(bridge)
+            required = devtools._doctor_checks(bridge, require_write=True)
+        self.assertTrue(read_only["ok"])
+        self.assertFalse(required["ok"])
+        checks = {row["name"]: row["pass"] for row in read_only["checks"]}
+        self.assertFalse(checks["write_permission"])
+        self.assertFalse(checks["gate_card_write"])
+
+    def test_validate_card_path_allowlist(self):
+        good = (
+            "GATE.CFG", "debug_br.wlm", "ZH_CN.HIF", "module.jsn", "meta.json",
+            "data.NOR", "S_236BBD.0", "S_236BBD.1", "SND/SHUT1.WAV",
+            "PORTS/P_236BBD.BIN", "FONTS/ZH_CN.HIF", "A+B-C_1.TXT",
+            "PORTS/AUDIT.LOG",
+        )
+        for name in good:
+            cli.validate_card_name(name)
+        bad = (
+            "../GATE.CFG", "A:\\GATE.CFG", "BACKUP/GATE.CFG", "AUDIT.LOG",
+            "sub/a.CFG", "PORTS/../GATE.CFG", "PORTS//X.BIN", "B_236BBD.FLG",
+            "tmp.TMP", "bak.BAK", "evil.exe", ".CFG", "noext", "a b.CFG",
+            "CON.WLM", "PORTS/CON.WLM", "x" * 44 + ".WLM",
+            "bad@name.TXT", "bad~name.TXT", "PORTS/bad#name.BIN",
+        )
+        for name in bad:
+            with self.assertRaises(ValueError, msg=name):
+                cli.validate_card_name(name)
+        for name in (
+            "B_236BBD.FLG", "README.MD", "PORTS/AUDIT.LOG",
+            "BACKUP/00000001_GATE.CFG.BAK",
+            "BACKUP/00000001_PORTS~P_236BBD.BIN.BAK",
+        ):
+            cli.validate_card_read_path(name)
+        for name in (
+            "BACKUP/../../../x", "README", "bad@name.TXT", "CON.TXT",
+            "BACKUP/bad@name", "PORTS/bad#name.BIN", "PORTS/../GATE.CFG",
+        ):
+            with self.assertRaises(ValueError, msg=name):
+                cli.validate_card_read_path(name)
+
+    def test_read_all_cli_combines_standard_ptp_and_fenestra_fallback(self):
+        transport = FakeStandardTransport()
+        bridge = FakeBridge()
+        bridge.files["DIAG.TXT"] = b"diag"
+        session = FakeSession(bridge, transport)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "card"
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                code = devtools.main(["read-all", "--output", str(output)])
+            self.assertEqual(code, 0)
+            self.assertEqual((output / "DCIM/100NCZ63/DSC_0001.NEF").read_bytes(),
+                             transport.data[10][1])
+            self.assertEqual((output / "DCIM/100NCZ63/EDIT.MOV").read_bytes(),
+                             transport.data[11][1])
+            self.assertEqual((output / "FENESTRA/GATE.CFG").read_bytes(), b"old-gate")
+            self.assertEqual((output / "FENESTRA/PORTS/P_236BBD.BIN").read_bytes(),
+                             b"port-bytes")
+            # Resume existing partial FENESTRA file.
+            (output / "FENESTRA/DIAG.TXT").unlink()
+            (output / "FENESTRA/DIAG.TXT.part").write_bytes(b"d")
+            (output / "DCIM/100NCZ63/DSC_0001.NEF").unlink()
+            (output / "DCIM/100NCZ63/DSC_0001.NEF.part").write_bytes(
+                transport.data[10][1][:6000])
+            transport.calls.clear()
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                code = devtools.main(["read-all", "--output", str(output)])
+            self.assertEqual(code, 0)
+            self.assertIn(0x101B, [c[0] for c in transport.calls])
+            self.assertEqual((output / "FENESTRA/DIAG.TXT").read_bytes(), b"diag")
+
+    def test_put_delete_rollback_audit_and_permission_default_off(self):
+        bridge = FakeBridge()
+        session = FakeSession(bridge)
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "new.wlm"
+            source.write_bytes(b"new-module-bytes")
+            output = io.StringIO()
+            bridge.write_enabled = False
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                with contextlib.redirect_stdout(output):
+                    code = devtools.main(["put", "--name", "new.wlm", "--file", str(source)])
+            self.assertEqual(code, 1)
+            self.assertNotIn("new.wlm", bridge.files)
+            self.assertIn("Card write", output.getvalue())
+            bridge.write_enabled = True
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(devtools.main([
+                        "put", "--name", "GATE.CFG", "--file", str(source)]), 0)
+                    self.assertEqual(bridge.files["GATE.CFG"], b"new-module-bytes")
+                    self.assertEqual(devtools.main(["rollback", "--name", "GATE.CFG"]), 0)
+                    self.assertEqual(bridge.files["GATE.CFG"], b"old-gate")
+                    self.assertEqual(devtools.main(["delete", "--name", "GATE.CFG"]), 0)
+                    self.assertNotIn("GATE.CFG", bridge.files)
+                    self.assertEqual(devtools.main(["rollback", "--name", "GATE.CFG"]), 0)
+                    self.assertEqual(bridge.files["GATE.CFG"], b"old-gate")
+                    self.assertEqual(devtools.main(["audit"]), 0)
+            self.assertTrue(any("rollback GATE.CFG" in line for line in bridge.audit))
+
+    def test_recording_and_no_space_refusals(self):
+        bridge = FakeBridge()
+        session = FakeSession(bridge)
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "mod.wlm"
+            source.write_bytes(b"abc")
+            bridge.recording = True
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(devtools.main([
+                        "put", "--name", "mod.wlm", "--file", str(source)]), 1)
+            self.assertNotIn("mod.wlm", bridge.files)
+            bridge.recording = False
+            bridge.no_space = True
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(devtools.main([
+                        "put", "--name", "mod.wlm", "--file", str(source)]), 1)
+            self.assertNotIn("mod.wlm", bridge.files)
+
+    def test_deploy_restart_success_and_auto_rollback(self):
+        bridge = FakeBridge()
+        session = FakeSession(bridge)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            module = root / "debug_bridge.wlm"
+            module.write_bytes(b"v2-module")
+            config = root / "GATE.CFG"
+            config.write_bytes(b"new-gate")
+            state_path = root / "deploy-state.json"
+            output = io.StringIO()
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                with contextlib.redirect_stdout(output):
+                    code = devtools.main([
+                        "deploy", "--item", f"GATE.CFG={config}",
+                        "--item", f"debug_bridge.wlm={module}",
+                        "--state", str(state_path)])
+            self.assertEqual(code, 2)
+            state = json.loads(state_path.read_text())
+            self.assertEqual(state["phase"], "awaiting_manual_restart")
+            self.assertFalse(state["reload"]["hot_reload_safe"])
+            self.assertEqual(bridge.files["GATE.CFG"], b"new-gate")
+            self.assertEqual(bridge.files["debug_bridge.wlm"], b"v2-module")
+            # Successful post-restart conclusion.
+            output = io.StringIO()
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                with contextlib.redirect_stdout(output):
+                    code = devtools.main(["conclude", "--state", str(state_path)])
+            self.assertEqual(code, 0)
+            state = json.loads(state_path.read_text())
+            self.assertEqual(state["phase"], "verified")
+            # Second deploy fails smoke after restart -> automatic rollback.
+            module.write_bytes(b"v3-broken")
+            bridge.fail_smoke = True
+            bridge.logs_text = ["module fault: smoke failed"]
+            state_path2 = root / "deploy2-state.json"
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    devtools.main([
+                        "deploy", "--item", f"GATE.CFG={config}",
+                        "--item", f"debug_bridge.wlm={module}",
+                        "--item", f"new.TXT={module}",
+                        "--state", str(state_path2)])
+            # GATE.CFG had new-gate before deploy2; debug_bridge had v2-module.
+            self.assertEqual(bridge.files["debug_bridge.wlm"], b"v3-broken")
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = devtools.main(["conclude", "--state", str(state_path2)])
+            self.assertEqual(code, 2)
+            state2 = json.loads(state_path2.read_text())
+            self.assertEqual(state2["phase"], "rolled_back")
+            self.assertEqual(bridge.files["debug_bridge.wlm"], b"v2-module")
+            self.assertNotIn("new.TXT", bridge.files)
+
+    def test_deploy_upload_failure_auto_rolls_back_and_rollback_state(self):
+        bridge = FakeBridge()
+        session = FakeSession(bridge)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = root / "first.TXT"
+            second = root / "second.TXT"
+            first.write_bytes(b"first")
+            second.write_bytes(b"second")
+            state_path = root / "state.json"
+            original = bridge.card_write
+
+            def fail_second(name, payload):
+                if name == "second.TXT":
+                    raise cli.DebugBridgeError(9, cli.FS_WRITE_BEGIN)
+                return original(name, payload)
+
+            bridge.card_write = fail_second
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = devtools.main([
+                        "deploy", "--item", f"first.TXT={first}",
+                        "--item", f"second.TXT={second}", "--state", str(state_path)])
+            self.assertEqual(code, 2)
+            self.assertNotIn("first.TXT", bridge.files)
+            state = json.loads(state_path.read_text())
+            self.assertEqual(state["phase"], "rolled_back")
+            # One-click rollback of a deploy state.
+            bridge.card_write = original
+            state_path2 = root / "state2.json"
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    devtools.main(["deploy", "--item", f"GATE.CFG={first}",
+                                   "--state", str(state_path2)])
+                    self.assertEqual(bridge.files["GATE.CFG"], b"first")
+                    self.assertEqual(devtools.main(["rollback", "--state", str(state_path2)]), 0)
+            self.assertEqual(bridge.files["GATE.CFG"], b"old-gate")
+
+
+if __name__ == "__main__":
+    unittest.main()
