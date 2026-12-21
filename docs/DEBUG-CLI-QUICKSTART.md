@@ -15,21 +15,31 @@ z63dbg status
 
 所有成功输出共用信封：`{"command","read_only","firmware":"C 2.01","payload_limit","result"}`；带身份信息时可能多 `model`。B 版没有顶层 `ok`，异常直接为非零退出和 Python 报错。`read_only` 是 CLI 分类，个别无写命令（如不带 `--dump` 的 `diag-read`）仍显示 `false`。
 
+**入口映射（以本仓库代码为准）。** 本仓库 `host/z63_debug_cli.py main()` 只暴露
+`status`、`modules`、`logs`、`menu` 等 21 个基础子命令加 7 个硬拒命令名
+（`FORBIDDEN_COMMANDS`，打开 USB 前退出 2）；下表 `gate-get` 起的 FDBG v2
+扩展**没有**做成它的子命令，而是 `DebugBridgeClient` 的方法，由
+`host/fenestra_devtools.py` 的子命令调用：`doctor` 读 gate（master、`24`、`31`），
+`diagnose` 调 `diag_read(dump=True)`，`list`/`backups`/`audit` 只读，
+`put`/`delete`/`rollback`/`deploy` 写卡且需相机已开 `Card write`
+（feature id `31`，默认关）。`gate-set`、`flag-clear`、`ui-goto`、`ui-tap`
+只有 Python 方法，没有 CLI 入口。协议细节见 `docs/z63-debug-bridge.md`。
+
 | 命令（接在 `z63dbg` 后） | 必填 / 范围 | `result` 结构 | 预期与边界 |
 |---|---|---|---|
 | `status` | — | `protocol,read_only,write_enabled,enabled,attached,modules{total,active},logs{cached,dropped},trigger{issue_count,completed_sequence,completed_result},menu_snapshot_ready,preimage_ok` | `protocol=1`、`read_only=true`、`write_enabled=false`、`enabled/attached/menu_snapshot_ready/preimage_ok=true` |
 | `modules [--page-size N]` | `N=1..8`，默认 8 | `total,modules[]`；项含 `index,file,sha256,phase,phase_name,entered,ui_puts,bytes` | 找 `debug_bridge.wlm`（FAT32 包为 `debug_br.wlm`）；正常为 `phase_name=active`,`entered=true` |
 | `logs [--after N] [--count N] [--all]` | `count=1..8`，默认 8；`after` 是排他游标 | `after,last_sequence,dropped,records[]`；项含 `sequence,time_ms,level,text` | `--all` 读 16 条环形缓存；`dropped>0` 表示旧记录已覆盖 |
 | `menu` | — | `installed,rows,catalog_state,page_identity,descriptor` | B 包 `installed=true,rows=51` |
-| `gate-get [--feature F]` | `F=master` (default) or `1..31` | `feature_id,master_on,armed,visible,persisted` | Card write uses feature ID 31. The host cannot enable it remotely. |
-| `gate-set [--feature F] --state on\|off [--persist]` | **write**. `F=master` or `1..23` | same fields | Without `--persist` the change is volatile. With it, write `A:\FENESTRA\GATE.CFG`. |
-| `diag-read [--dump] [--max-bytes N]` | 默认 65,536，最大 16 MiB | `dumped,total_bytes,bytes,crc32,sha256,text` | 无 `--dump` 只读 `DIAG.TXT`；`--dump` 会先写卡，仅批准后 |
-| `flag-clear [--backup]` | **写操作** | `existed,backed_up,cleared` | 删除 `B_236BBD.FLG`；`--backup` 先写 `.BAK`；首轮禁止 |
-| `card-stat --name NAME` | 必填 | `name,path,exists,size,flags,crc32,sha256` | 只查 `A:\FENESTRA\` |
-| `card-get --name NAME [--output NEW] [--max-bytes N]` | 必填；输出文件必须不存在 | `name,path,total_bytes,bytes,crc32,sha256`，再带 `hex` 或 `output` | 读卡；不覆盖已有本地文件 |
-| `card-put --name NAME --input LOCAL` | **写卡**；本地文件必须存在 | `name,path,session_id,exists,size,crc32,sha256` | 禁空格/路径，ASCII 文件名 `<48`，扩展名限 `.cfg/.txt/.log/.bin/.wlm/.hif/.json/.0`；临时文件校验后提交 |
-| `ui-goto --page PAGE` | **注入导航**；别名或正整数 ID | `page_id,page_hex,accepted,preimage_ok` | `setup/690`、`fenestra/0x7000`、`h265/0x7001`、`nraw/0x7002`、`desqueeze/0x7003`；`accepted` 不等于界面已确认 |
-| `ui-state` | — | `page_id,page_hex,selected_row,rows,master_on,armed_mask,menu_installed,ui_tap_confirmed,ui_goto_confirmed,ui_key_confirmed,preimage_ok` | 正常应见 `menu_installed=true,rows=51,preimage_ok=true` |
+| `gate_get(F)` → `doctor` | `F=master` (default) or `1..31` | `feature_id,master_on,armed,visible,persisted` | Card write uses feature ID 31. The host cannot enable it remotely. |
+| `gate_set(F, on/off, persist)` | **write**, method only. `F=master` or `1..23`, rejects `>= 24` | same fields | Without `persist` the change is volatile. With it, write `A:\FENESTRA\GATE.CFG`. |
+| `diag_read(dump, N)` → `diagnose` | 默认 65,536，最大 16 MiB | `dumped,total_bytes,bytes,crc32,sha256,text` | 无 `dump` 只读 `DIAG.TXT`；`dump=True` 会先写卡，仅批准后 |
+| `flag_clear(backup)` | **写操作**，method only | `existed,backed_up,cleared` | 删除 `B_236BBD.FLG`；`backup=True` 先写 `.BAK`；首轮禁止 |
+| `card_stat(NAME)` → `put`/`deploy` 内部 | 必填 | `name,path,exists,size,flags,crc32,sha256` | 只查 `A:\FENESTRA\` |
+| `card_read(NAME)` → `read-all --output DIR` | 输出目录必须不存在或为空 | `name,path,total_bytes,bytes,crc32,sha256` | 读卡；不覆盖已有本地文件 |
+| `card_write(NAME, bytes)` → `put --name NAME --file LOCAL` | **写卡**；本地文件必须存在 | `name,path,session_id,exists,size,crc32,sha256` | 禁空格/路径，ASCII 文件名 `<48`，扩展名限 `.cfg/.txt/.log/.bin/.wlm/.hif/.json/.0`；临时文件校验后提交 |
+| `ui_goto(PAGE)` | **注入导航**，method only；别名或正整数 ID | `page_id,page_hex,accepted,preimage_ok` | `setup/690`、`fenestra/0x7000`、`h265/0x7001`、`nraw/0x7002`、`desqueeze/0x7003`；`accepted` 不等于界面已确认 |
+| `ui_state()` | method only | `page_id,page_hex,selected_row,rows,master_on,armed_mask,menu_installed,ui_tap_confirmed,ui_goto_confirmed,ui_key_confirmed,preimage_ok` | 正常应见 `menu_installed=true,rows=51,preimage_ok=true` |
 
 **成功样例（计数/日志/trigger 随运行变化）：**
 
@@ -79,20 +89,20 @@ port_state!=0; progress_seq>0
 | `integrity(4)` / `bounds(6)` / `stale(7)` | 文件/协议/范围不匹配或请求过期；断开重连并停写，绝不盲重试非幂等命令 |
 | `menu.rows!=51`、`installed=false`、黑屏/取景异常/菜单消失 | 停测，保留画面与完整输出；能正常关机时关机，完全断电后移除测试卡 |
 | `card-get --output` 报已存在 | 换一个新的输出路径；工具不会覆盖旧文件 |
-| `--feature` range errors | `gate-get` accepts `master` or `1..31`. `gate-set` remains limited to `master` or `1..23`. Card write is feature 31. |
+| `--feature` range errors | `gate_get` accepts `master` or `1..31`. `gate_set` remains limited to `master` or `1..23`. Card write is feature 31. |
 | `diag-read` 无内容/`not_ready` | 卡未挂载或 `DIAG.TXT` 不存在；`--dump` 会写卡，仅在批准后 |
 | `ui-goto.accepted=false` 或画面未变 | 页面不可用/被门控；必须以 `ui_goto_confirmed=true` 且相机画面确实变化为准 |
 | `preimage_ok=false` | fail-closed；停止所有操作，不得继续绕过 |
 
 **批准后才可用的写操作示例（首轮勿跑）：**
 
+本仓库中经 CLI 可达的写操作只有 `fenestra_devtools.py` 的子命令（其余仅为
+Python 方法，需自行写脚本调用）：
+
 ```powershell
-z63dbg gate-set --feature 2 --state on
-z63dbg gate-set --feature 2 --state on --persist
-z63dbg diag-read --dump
-z63dbg flag-clear --backup
-z63dbg card-put --name TEST.BIN --input .\TEST.BIN
-z63dbg ui-goto --page fenestra
+python -B host\fenestra_devtools.py doctor --require-write
+python -B host\fenestra_devtools.py diagnose            # 含 diag_dump，会写卡
+python -B host\fenestra_devtools.py put --name TEST.BIN --file .\TEST.BIN
 ```
 
 离线验证范围：B 包 CLI 的 13 个命令帮助均退出 0；18 个调用经内存 transport 验证了信封与 `result` 字段；76 B 解码器用合成快照自检。未连接真机、未执行真实 USB/PTP、未写卡。
