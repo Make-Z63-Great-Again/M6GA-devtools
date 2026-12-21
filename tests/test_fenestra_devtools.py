@@ -488,7 +488,7 @@ class DevtoolsCliTests(unittest.TestCase):
                     code = devtools.main(["put", "--name", "new.wlm", "--file", str(source)])
             self.assertEqual(code, 1)
             self.assertNotIn("new.wlm", bridge.files)
-            self.assertIn("Card write", output.getvalue())
+            self.assertIn("Developer Mode", output.getvalue())
             bridge.write_enabled = True
             with unittest.mock.patch.object(devtools, "open_session", session.open):
                 with contextlib.redirect_stdout(output):
