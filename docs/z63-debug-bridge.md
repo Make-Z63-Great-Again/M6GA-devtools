@@ -26,9 +26,12 @@
   只接受 `selftest` 和 `ui-refresh`；模块健康测试只读快照已加载 WLM。
 - WLM 热开关只切换 worker 的 `runtime_enabled` 门，不卸载模块、不改卡文件、
   不加载固件、不按地址调用任意函数。
-- `CONFIG_GET`/`CONFIG_SET` 读取、写入并立即回读卡文件
-  `A:\FENESTRA\GATE.CFG`（magic、`master_on`、CRC32）。它是卡文件，不是
-  内部 NVM/Flash；写入不会静默切换当前运行的 Fenestra 总开关。
+- `CONFIG_GET`/`CONFIG_SET` 只读写 `FxZ63DebugState.config[8]` 这 8 个
+  **易失 RAM 调试槽**，不打开、不校验、不提交任何卡文件；`STATUS`/CLI 输出
+  必须标为 `storage=volatile_ram`、`volatile=true`，不得称为 `GATE.CFG`。
+  真正的持久门控走 `GATE_GET`/`GATE_SET`，由真实 Gate 服务写
+  `A:\FENESTRA\GATE.CFG` 并读回；主机 `GATE_SET` 仍拒绝 feature id `>= 24`。
+  两者都不是内部 NVM/Flash 写入。
 - 同一个非零 `request_id` 携带完全相同的请求时，返回缓存回复，不重复按键、
   切换模块或写卡；同号但内容不同返回 `integrity`。
 - 关闭模块绑定、菜单禁用、模块 panic、PTP 会话变化或关机都会撤销端点。
@@ -63,8 +66,8 @@ FDBG v2 扩展 opcode（`17..35`，仅 `protocol=2`）：
 | `18` | `GATE_SET` | 受控写 | 只允许 `master` 或 `1..23`，**拒绝 `>= 24`** |
 | `19` / `20` | `DIAG_DUMP` / `DIAG_READ` | 写卡 / 只读 | `DUMP` 在卡上生成 `DIAG.TXT`，需单独批准 |
 | `21` | `FLAG_CLEAR` | 受控写 | 删除异常标记，`flag_clear(backup=True)` 先留 `.BAK` |
-| `22` / `23` | `FS_STAT` / `FS_READ_CHUNK` | 只读 | 仅 `A:\FENESTRA\` |
-| `24`–`27` | `FS_WRITE_BEGIN/CHUNK/COMMIT/ABORT` | **写卡** | 需相机菜单 `Card write`（feature id `31`）已开 |
+| `22` / `23` | `FS_STAT` / `FS_READ_CHUNK` | 只读 | `A:\FENESTRA\` 整个子树；路径穿越/绝对路径/控制字符/保留名拒绝 |
+| `24`–`27` | `FS_WRITE_BEGIN/CHUNK/COMMIT/ABORT` | **写卡** | 需相机菜单 `Card write`（feature id `31`）已开；仅 `A:\FENESTRA\` 子树，必须 SHA-256 校验 + 原子替换；禁写 `BACKUP/` 与 `AUDIT.LOG` |
 | `28`–`30` | `UI_TAP` / `UI_GOTO` / `UI_STATE` | 注入 / 只读 | `TAP`、`GOTO` 只走白名单页面与按键 |
 | `31`–`35` | `FS_LIST` / `FS_DELETE` / `FS_BACKUPS` / `FS_ROLLBACK` / `FS_AUDIT` | 只读 / 受控写 | `DELETE`、`ROLLBACK` 为受控写，其余只读 |
 
@@ -156,11 +159,11 @@ scripts/z63_debug_cli.sh status --json
   "result": {
     "key": 0,
     "value": 1,
-    "name": "gate.master_on",
-    "storage": "A:\\FENESTRA\\GATE.CFG",
+    "name": "debug.config[0]",
+    "storage": "volatile_ram",
     "present": true,
     "writable": true,
-    "volatile": false
+    "volatile": true
   }
 }
 ```
@@ -195,7 +198,7 @@ scripts/z63_debug_cli.sh status --json
 {
   "command": "flash-write",
   "accepted": false,
-  "reason": "Flash/NOR/NAND write and erase operations are prohibited; only controlled RAM and GATE.CFG state are available",
+  "reason": "Flash/NOR/NAND write and erase operations are prohibited; only controlled RAM and volatile debug config are available; GATE.CFG changes require GATE_SET",
   "flash_write": false,
   "nvm_write": false,
   "nor_write": false,
@@ -235,14 +238,18 @@ PTP 只读操作。它要求 `protocol=2`，所有写卡命令先过 `_require_w
 | `put` / `deploy` | **写卡** | `FS_WRITE_BEGIN/CHUNK/COMMIT`，失败自动 `FS_ROLLBACK` |
 | `delete` / `rollback` / `conclude` | **写卡** | `FS_DELETE` / `FS_ROLLBACK` |
 
-`put` 与 `deploy` 只写 `A:\FENESTRA\` 下白名单目录与扩展名：`FS_WRITE_BEGIN`
-携带长度、CRC32、SHA-256 描述符，按 512 B 分块上传后 `FS_WRITE_COMMIT`
-由相机校验并原子替换，任何异常都会 `FS_WRITE_ABORT`；主机随后回读
-`FS_STAT` 比对 SHA-256，不一致时自动 `FS_ROLLBACK` 或 `FS_DELETE`。单文件
-上限 16 MiB，`FENESTRA\` 总量上限 64 MiB。
+`put` 与 `deploy` 可写整个 `A:\FENESTRA\` 子树（`BOOT.BIN`、`PORTS/`、
+`FONTS/`、`LUTS/`、`*.wlm`、`GATE.CFG` 等），但仍严格限制在该子树内：
+路径总长受 FDBG v2 名称字段 `<48` 限制，最多 8 段、每段 1..31 字符，拒绝
+穿越、绝对路径、盘符/冒号、控制/非 ASCII、DOS 保留名以及 `BACKUP/`
+和 `AUDIT.LOG` 写入。`FS_WRITE_BEGIN` 必须携带 SHA-256 描述符，按 512 B
+分块上传后 `FS_WRITE_COMMIT` 由相机校验并原子替换，任何异常都会
+`FS_WRITE_ABORT`；主机随后回读 `FS_STAT` 比对 SHA-256，不一致时自动
+`FS_ROLLBACK` 或 `FS_DELETE`。单文件上限 16 MiB，`FENESTRA\` 总量上限
+64 MiB。
 
 `pipeline` 是一次性受控测试流：状态/门禁检查、白名单按键序列、目标模块
-关闭/开启并恢复初始状态、`GATE.CFG` 单键读写回读与恢复、256 B probe
+关闭/开启并恢复初始状态、8 个易失 RAM 调试配置槽读写回读与恢复、256 B probe
 写入/回读/恢复、全模块健康 smoke、最终状态检查。独立步骤失败会保留在 JSON
 报告中并继续其余步骤；`--report` 只能写新文件。
 

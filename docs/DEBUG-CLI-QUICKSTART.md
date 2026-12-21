@@ -37,7 +37,7 @@ z63dbg status
 | `flag_clear(backup)` | **写操作**，method only | `existed,backed_up,cleared` | 删除 `B_236BBD.FLG`；`backup=True` 先写 `.BAK`；首轮禁止 |
 | `card_stat(NAME)` → `put`/`deploy` 内部 | 必填 | `name,path,exists,size,flags,crc32,sha256` | 只查 `A:\FENESTRA\` |
 | `card_read(NAME)` → `read-all --output DIR` | 输出目录必须不存在或为空 | `name,path,total_bytes,bytes,crc32,sha256` | 读卡；不覆盖已有本地文件 |
-| `card_write(NAME, bytes)` → `put --name NAME --file LOCAL` | **写卡**；本地文件必须存在 | `name,path,session_id,exists,size,crc32,sha256` | 禁空格/路径，ASCII 文件名 `<48`，扩展名限 `.cfg/.txt/.log/.bin/.wlm/.hif/.json/.0`；临时文件校验后提交 |
+| `card_write(NAME, bytes)` → `put --name NAME --file LOCAL` | **写卡**；本地文件必须存在 | `name,path,session_id,exists,size,crc32,sha256` | 仅 `A:\FENESTRA\` 整棵子树；禁穿越/绝对路径/控制字符/保留名/`BACKUP/`/`AUDIT.LOG`，路径受 FDBG v2 名称字段 `<48` 限制；需 SHA-256 校验并原子替换 |
 | `ui_goto(PAGE)` | **注入导航**，method only；别名或正整数 ID | `page_id,page_hex,accepted,preimage_ok` | `setup/690`、`fenestra/0x7000`、`h265/0x7001`、`nraw/0x7002`、`desqueeze/0x7003`；`accepted` 不等于界面已确认 |
 | `ui_state()` | method only | `page_id,page_hex,selected_row,rows,master_on,armed_mask,menu_installed,ui_tap_confirmed,ui_goto_confirmed,ui_key_confirmed,preimage_ok` | 正常应见 `menu_installed=true,rows=51,preimage_ok=true` |
 
