@@ -44,6 +44,7 @@ PTP_OPEN_SESSION = 0x1002
 PTP_CLOSE_SESSION = 0x1003
 FENESTRA_OPCODES = frozenset((0x95e0, 0x95e1, 0x95e2, 0x95e3))
 STANDARD_OPCODES = frozenset((PTP_GET_DEVICE_INFO, PTP_OPEN_SESSION, PTP_CLOSE_SESSION))
+STANDARD_OPCODES_EXTENDED = frozenset(STANDARD_OPCODES | STANDARD_READ_OPS)
 HEADER = struct.Struct("<IHHI")
 WINUSB_HINT = (
     "Power the camera on, reconnect the USB cable, close apps that may own it, "
@@ -720,7 +721,7 @@ class WinUsbPtp:
             raise RuntimeError("PTP transaction IDs exhausted; reopen")
         self.tid += 1
         return self._exchange(opcode, tuple(params), None, maximum, self.tid,
-                              STANDARD_OPCODES)
+                              STANDARD_OPCODES_EXTENDED)
 
     def _release_handles(self):
         api = self.api
