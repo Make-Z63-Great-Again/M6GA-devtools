@@ -136,8 +136,9 @@ Linux/macOS shell 入口为 `scripts/z63_debug_cli.sh`。包装脚本只定位�
     "protocol": 2,
     "read_only": false,
     "write_enabled": true,
-    "scope": "controlled_ram_and_gate_cfg_only",
-    "persistent_config": "A:\\FENESTRA\\GATE.CFG",
+    "scope": "controlled_ram_and_volatile_debug_config",
+    "volatile_debug_config": "RAM config[8] via CONFIG_GET/CONFIG_SET (not GATE.CFG)",
+    "persistent_gate_config": "A:\\FENESTRA\\GATE.CFG via GATE_GET/GATE_SET only",
     "modules": {"total": 15, "active": 14},
     "preimage_ok": true
   }
@@ -150,7 +151,7 @@ Linux/macOS shell 入口为 `scripts/z63_debug_cli.sh`。包装脚本只定位�
 {
   "command": "flash-write",
   "accepted": false,
-  "reason": "Flash/NOR/NAND write and erase operations are prohibited; only controlled RAM and GATE.CFG state are available",
+  "reason": "Flash/NOR/NAND write and erase operations are prohibited; only controlled RAM and volatile debug config are available; GATE.CFG changes require GATE_SET",
   "flash_write": false,
   "nvm_write": false,
   "nor_write": false,

@@ -418,28 +418,32 @@ class DevtoolsCliTests(unittest.TestCase):
             "GATE.CFG", "debug_br.wlm", "ZH_CN.HIF", "module.jsn", "meta.json",
             "data.NOR", "S_236BBD.0", "S_236BBD.1", "SND/SHUT1.WAV",
             "PORTS/P_236BBD.BIN", "FONTS/ZH_CN.HIF", "A+B-C_1.TXT",
-            "PORTS/AUDIT.LOG",
+            "PORTS/AUDIT.LOG", "BOOT.BIN", "LUTS/FUJI.CUBE", "LUTS/my.vlt",
+            "SUB/CUSTOM.DAT", "A/B/C/D/E.TXT", "noext", "tmp.TMP", "bak.BAK",
+            "evil.exe", "B_236BBD.FLG",
         )
         for name in good:
             cli.validate_card_name(name)
         bad = (
-            "../GATE.CFG", "A:\\GATE.CFG", "BACKUP/GATE.CFG", "AUDIT.LOG",
-            "sub/a.CFG", "PORTS/../GATE.CFG", "PORTS//X.BIN", "B_236BBD.FLG",
-            "tmp.TMP", "bak.BAK", "evil.exe", ".CFG", "noext", "a b.CFG",
-            "CON.WLM", "PORTS/CON.WLM", "x" * 44 + ".WLM",
-            "bad@name.TXT", "bad~name.TXT", "PORTS/bad#name.BIN",
+            "../GATE.CFG", "A:\\GATE.CFG", "/GATE.CFG", "BACKUP/GATE.CFG",
+            "BACKUP/SUB/x.BIN", "AUDIT.LOG", "PORTS/../GATE.CFG",
+            "PORTS//X.BIN", ".CFG", "a b.CFG", "CON.WLM", "PORTS/CON.WLM",
+            "COM1.TXT", "x" * 44 + ".WLM", "bad@name.TXT", "bad~name.TXT",
+            "PORTS/bad#name.BIN", "A/B/C/D/E/F/G/H/I", "x.TXT.",
+            "PORTS/x.txt:stream",
         )
         for name in bad:
             with self.assertRaises(ValueError, msg=name):
                 cli.validate_card_name(name)
         for name in (
-            "B_236BBD.FLG", "README.MD", "PORTS/AUDIT.LOG",
+            "B_236BBD.FLG", "README", "README.MD", "PORTS/AUDIT.LOG",
+            "AUDIT.LOG", "BOOT.BIN", "LUTS/FUJI.CUBE",
             "BACKUP/00000001_GATE.CFG.BAK",
             "BACKUP/00000001_PORTS~P_236BBD.BIN.BAK",
         ):
             cli.validate_card_read_path(name)
         for name in (
-            "BACKUP/../../../x", "README", "bad@name.TXT", "CON.TXT",
+            "BACKUP/../../../x", "bad@name.TXT", "CON.TXT",
             "BACKUP/bad@name", "PORTS/bad#name.BIN", "PORTS/../GATE.CFG",
         ):
             with self.assertRaises(ValueError, msg=name):

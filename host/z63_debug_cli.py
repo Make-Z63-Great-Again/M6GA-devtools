@@ -25,8 +25,7 @@ HEADER = 32
 MAX_DATA = 768
 MAX_PAYLOAD = 64
 MAX_CLI_READ = 16 * 1024 * 1024
-CONFIG_SLOTS = 1
-GATE_CFG_KEY = 0
+CONFIG_SLOTS = 8
 CONFIG_PRESENT = 1
 CONFIG_WRITABLE = 2
 PROBE_BYTES = 256
@@ -81,11 +80,6 @@ FS_LIST_PAGE = 8
 MAX_REQ_PAYLOAD = FS_CHUNK
 FS_CHECK_CRC32 = 1
 FS_CHECK_SHA256 = 2
-CARD_ALLOWED_DIRS = ("FONTS", "PORTS", "SND", "PLUGINS")
-CARD_ALLOWED_EXTS = (
-    ".cfg", ".txt", ".log", ".bin", ".wlm", ".hif", ".jsn", ".json",
-    ".nor", ".0", ".1", ".wav",
-)
 UI_NORM_MAX = 10000
 UI_ACTIONS = {"tap": 0, "press": 1, "release": 2}
 UI_PAGE_ALIASES = {
@@ -96,59 +90,15 @@ UI_PAGE_ALIASES = {
     "desqueeze": 0x7006,
 }
 
-def validate_card_name(name):
-    if not isinstance(name, str) or not name:
-        raise ValueError("card filename must be a non-empty string")
-    try:
-        raw = name.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise ValueError("card filename must be ASCII") from exc
-    if len(raw) >= FS_MAX_NAME:
-        raise ValueError(f"card filename must be < {FS_MAX_NAME} bytes")
-    parts = name.split("/")
-    if len(parts) > 2 or any(not part for part in parts):
-        raise ValueError(f"invalid card path: {name!r}")
-    if len(parts) == 2 and parts[0].upper() not in CARD_ALLOWED_DIRS:
-        raise ValueError(f"directory {parts[0]!r} not in A:\\FENESTRA\\ allowlist")
-    filename = parts[-1]
-    if not _card_segment_valid(filename, backup=False):
-        raise ValueError(f"invalid card filename: {name!r}")
-    dot = filename.rfind(".")
-    if dot <= 0 or dot == len(filename) - 1:
-        raise ValueError(f"card filename missing extension: {name!r}")
-    ext = filename[dot:].lower()
-    if ext not in CARD_ALLOWED_EXTS:
-        raise ValueError(f"extension {ext!r} not in A:\\FENESTRA\\ allowlist")
-    if name.upper() == "AUDIT.LOG":
-        raise ValueError("AUDIT.LOG is moved only by the camera audit path")
-    return raw
-
-
-def validate_card_read_path(name):
-    if not isinstance(name, str) or not name:
-        raise ValueError("card path must be a non-empty string")
-    try:
-        raw = name.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise ValueError("card path must be ASCII") from exc
-    if len(raw) >= FS_MAX_NAME:
-        raise ValueError(f"card path must be < {FS_MAX_NAME} bytes")
-    parts = name.split("/")
-    if len(parts) > 2 or any(not p for p in parts):
-        raise ValueError(f"invalid card path: {name!r}")
-    if len(parts) == 2:
-        directory = parts[0].upper()
-        if directory not in (*CARD_ALLOWED_DIRS, "BACKUP"):
-            raise ValueError(f"directory {parts[0]!r} not in A:\\FENESTRA\\ read allowlist")
-        if not _card_readable_name_valid(parts[1], backup=directory == "BACKUP"):
-            raise ValueError(f"invalid card read path: {name!r}")
-    elif not _card_readable_name_valid(name, backup=False):
-        raise ValueError(f"invalid card read path: {name!r}")
-    return raw
+CARD_MAX_SEGMENTS = 8
+CARD_MAX_SEGMENT = 31
+CARD_DIR_MAX = 12  # FS_LIST payload limit in FDBG v2
 
 
 def _card_segment_valid(segment, *, backup=False):
-    if not 1 <= len(segment) <= 31 or segment[0] == "." or segment[-1] == ".":
+    if not 1 <= len(segment) <= CARD_MAX_SEGMENT:
+        return False
+    if segment[0] == "." or segment[-1] == "." or segment[-1] == " ":
         return False
     allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-+"
     if backup:
@@ -161,17 +111,51 @@ def _card_segment_valid(segment, *, backup=False):
                  base[3] in "123456789"))
 
 
-def _card_readable_name_valid(name, *, backup=False):
-    if not _card_segment_valid(name, backup=backup):
+def _card_path_valid(name, *, write):
+    if not isinstance(name, str) or not name:
+        raise ValueError("card path must be a non-empty string")
+    try:
+        raw = name.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("card path must be ASCII") from exc
+    if len(raw) >= FS_MAX_NAME:
+        raise ValueError(f"card path must be < {FS_MAX_NAME} bytes (FDBG v2 name field)")
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch in '\\:*?"<>|' for ch in name):
+        raise ValueError(f"forbidden character in card path: {name!r}")
+    parts = name.split("/")
+    if len(parts) > CARD_MAX_SEGMENTS or any(not part for part in parts):
+        raise ValueError(f"invalid card path: {name!r}")
+    if any(part in (".", "..") for part in parts):
+        raise ValueError(f"invalid card path segment: {name!r}")
+    backup = parts[0].upper() == "BACKUP"
+    if write and backup:
+        raise ValueError("BACKUP/ is reserved for the camera backup path")
+    if write and name.upper() == "AUDIT.LOG":
+        raise ValueError("AUDIT.LOG is moved only by the camera audit path")
+    for part in parts:
+        if not _card_segment_valid(part, backup=(not write and backup)):
+            raise ValueError(f"invalid card path segment: {part!r}")
+    return raw
+
+
+def validate_card_name(name):
+    """Validate a writable path under A:\\FENESTRA\\ (whole subtree)."""
+    return _card_path_valid(name, write=True)
+
+
+def validate_card_read_path(name):
+    """Validate a readable path under A:\\FENESTRA\\ (including BACKUP/)."""
+    return _card_path_valid(name, write=False)
+
+
+def _card_dir_valid(dir_name):
+    if not isinstance(dir_name, str):
         return False
-    if backup:
+    if not dir_name:
         return True
-    dot = name.rfind(".")
-    if dot <= 0 or dot == len(name) - 1:
+    if len(dir_name) > CARD_DIR_MAX or "/" in dir_name or "\\" in dir_name:
         return False
-    ext = name[dot + 1:]
-    return (1 <= len(ext) <= 15 and
-            all(ch.isascii() and ch.isalnum() for ch in ext))
+    return _card_segment_valid(dir_name)
 
 
 def parse_ui_page(text):
@@ -363,8 +347,9 @@ class DebugBridgeClient:
             "protocol": values[0],
             "read_only": False,
             "write_enabled": bool(values[2]),
-            "scope": "controlled_ram_and_gate_cfg_only",
-            "persistent_config": "A:\\FENESTRA\\GATE.CFG",
+            "scope": "controlled_ram_and_volatile_debug_config",
+            "volatile_debug_config": "RAM config[8] via CONFIG_GET/CONFIG_SET (not GATE.CFG)",
+            "persistent_gate_config": "A:\\FENESTRA\\GATE.CFG via GATE_GET/GATE_SET only",
             "flash_write_enabled": False,
             "nvm_write_enabled": False,
             "firmware_write_enabled": False,
@@ -733,15 +718,15 @@ class DebugBridgeClient:
             raise ValueError("debug config identity/readback differs")
         if operation == CONFIG_SET and flags != (
                 CONFIG_PRESENT | CONFIG_WRITABLE):
-            raise ValueError("gate.cfg write was not durably read back")
+            raise ValueError("volatile debug config write was not read back")
         return {
             "key": echoed,
             "value": readback,
-            "name": "gate.master_on",
-            "storage": "A:\\FENESTRA\\GATE.CFG",
+            "name": f"debug.config[{echoed}]",
+            "storage": "volatile_ram",
             "present": bool(flags & CONFIG_PRESENT),
             "writable": bool(flags & CONFIG_WRITABLE),
-            "volatile": False,
+            "volatile": True,
         }
 
     def config_get(self, key):
@@ -900,10 +885,8 @@ class DebugBridgeClient:
         return self.card_read_range(name, 0, max_bytes)
 
     def card_list(self, dir_name=""):
-        if dir_name:
-            if "/" in dir_name or "\\" in dir_name or dir_name.upper() not in (
-                    *CARD_ALLOWED_DIRS, "BACKUP"):
-                raise ValueError(f"invalid card directory: {dir_name!r}")
+        if dir_name and not _card_dir_valid(dir_name):
+            raise ValueError(f"invalid card directory: {dir_name!r}")
         raw_dir = dir_name.encode("ascii")
         cursor = 0
         entries = []
@@ -1176,7 +1159,7 @@ class DebugBridgeClient:
         report = {
             "pipeline": "z63-debug-remote-pipeline/v1",
             "ok": False,
-            "safe_write_scope": "controlled_ram_and_gate_cfg_only",
+            "safe_write_scope": "controlled_ram_and_volatile_debug_config",
             "flash_write_enabled": False,
             "nvm_write_enabled": False,
             "firmware_write_enabled": False,
@@ -1272,8 +1255,9 @@ class DebugBridgeClient:
                     "restored": restored,
                 })
             return {
-                "key": GATE_CFG_KEY,
-                "storage": "A:\\FENESTRA\\GATE.CFG",
+                "name": "debug.config[8] (volatile RAM)",
+                "storage": "volatile_ram",
+                "volatile": True,
                 "words": words,
             }
 
@@ -1314,7 +1298,7 @@ class DebugBridgeClient:
         record("status", require_ready)
         record("key-sequence", key_sequence)
         record("module-toggle", module_toggle)
-        record("config-gate-cfg", config_roundtrip)
+        record("config-ram-roundtrip", config_roundtrip)
         record("probe-256-roundtrip", probe_roundtrip)
         record("module-health-smoke", health_smoke)
         record("final-status", require_ready)
@@ -1384,7 +1368,8 @@ def forbidden_command(name):
     """Return the rejection reason for a write/erase command name, else None."""
     if name in FORBIDDEN_COMMANDS:
         return ("Flash/NOR/NAND write and erase operations are prohibited; "
-                "only controlled RAM and GATE.CFG state are available")
+                "only controlled RAM and volatile debug config are available; "
+                "GATE.CFG changes require GATE_SET")
     return None
 
 
