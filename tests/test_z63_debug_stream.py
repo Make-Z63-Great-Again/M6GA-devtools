@@ -103,9 +103,7 @@ class BridgeServer:
             return self._reply(operation, request_id, 1)
         if operation == cli.PROBE_WRITE and (not payload or arg1 != len(payload)):
             return self._reply(operation, request_id, 1)
-        if operation in (cli.WRITE_MEMORY, cli.FLASH_WRITE, cli.FLASH_ERASE,
-                         cli.NOR_WRITE, cli.NOR_ERASE, cli.NAND_WRITE,
-                         cli.NAND_ERASE):
+        if operation == cli.WRITE_MEMORY:
             return self._reply(operation, request_id, 5)
         if operation == cli.STATUS:
             if self.pending_sequence and self.auto_ack:
