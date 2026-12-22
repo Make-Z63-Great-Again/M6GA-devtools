@@ -67,13 +67,13 @@ FDBG v2 扩展 opcode（`17..35`，仅 `protocol=2`）：
 | `19` / `20` | `DIAG_DUMP` / `DIAG_READ` | 写卡 / 只读 | `DUMP` 在卡上生成 `DIAG.TXT`，需单独批准 |
 | `21` | `FLAG_CLEAR` | 受控写 | 删除异常标记，`flag_clear(backup=True)` 先留 `.BAK` |
 | `22` / `23` | `FS_STAT` / `FS_READ_CHUNK` | 只读 | `A:\FENESTRA\` 整个子树；路径穿越/绝对路径/控制字符/保留名拒绝 |
-| `24`–`27` | `FS_WRITE_BEGIN/CHUNK/COMMIT/ABORT` | **写卡** | 需相机菜单 `Card write`（feature id `31`）已开；仅 `A:\FENESTRA\` 子树，必须 SHA-256 校验 + 原子替换；禁写 `BACKUP/` 与 `AUDIT.LOG` |
+| `24`–`27` | `FS_WRITE_BEGIN/CHUNK/COMMIT/ABORT` | **写卡** | 需相机菜单 **「开发者模式」**（合并控制 feature id `24` 与 `31`）已开；仅 `A:\FENESTRA\` 子树，必须 SHA-256 校验 + 原子替换；禁写 `BACKUP/` 与 `AUDIT.LOG` |
 | `28`–`30` | `UI_TAP` / `UI_GOTO` / `UI_STATE` | 注入 / 只读 | `TAP`、`GOTO` 只走白名单页面与按键 |
 | `31`–`35` | `FS_LIST` / `FS_DELETE` / `FS_BACKUPS` / `FS_ROLLBACK` / `FS_AUDIT` | 只读 / 受控写 | `DELETE`、`ROLLBACK` 为受控写，其余只读 |
 
-卡写开关是 **`Card write` feature id `31`，默认关**。主机 `gate_set` 硬性
-拒绝 `>= 24`，所以 USB 调试桥（feature id `24`）与卡写（`31`）只能在
-相机 Fenestra 菜单由人打开，主机无法远程启用。`fenestra_devtools.py
+USB 调试读与卡写已合并为单一菜单开关 **「开发者模式」（默认关）**；内部仍分别对应
+feature id `24`（调试桥）与 `31`（卡写权限）。主机 `gate_set` 硬性拒绝 `>= 24`，所以只能在
+相机 Fenestra 菜单由人开启，主机无法远程启用。`fenestra_devtools.py
 doctor` 用 `gate_get` 读这两项，未开时 `gate_debug_bridge` /
 `gate_card_write` 判为不通过。扩展 opcode 在 `protocol=1` 回退模式下一律
 由主机以 `unsupported(3)` 拒绝，不会发送到相机。
@@ -92,7 +92,7 @@ doctor` 用 `gate_get` 读这两项，未开时 `gate_debug_bridge` /
 统一使用脱敏包装脚本；显式执行才打开 USB，`import` 不会连接相机。
 
 Windows 下无论走 WPD 还是 WinUSB 驱动均可零外部依赖直连（严格只读、禁写
-Flash）；`c98c21e` 下 USB 调试需先在相机菜单显式启用。
+Flash）；`r5e` 及整合版需先在相机菜单显式开启 **「开发者模式」**（默认关，同时允许 USB 读写）。
 
 `host/ptp_wpd.py` 优先尝试 `comtypes`，不可用或当前线程 COM 模式不兼容时
 自动回退到纯 `ctypes` 的 WPD COM vtable 驱动（`PortableDeviceApi.dll` /
@@ -224,7 +224,7 @@ scripts/z63_debug_cli.sh status --json
 `fenestra_devtools.py` 是独立的卡级工具，复用 `z63_debug_cli.DebugBridgeClient`
 的 FDBG v2 扩展 opcode，以及 `fenestra_card_ptp.StandardCardReader` 的标准
 PTP 只读操作。它要求 `protocol=2`，所有写卡命令先过 `_require_write()`：
-相机未开 `Card write`（`status.write_enabled=false`）时抛 `PermissionError`，
+相机未开 **「开发者模式」**（`status.write_enabled=false`）时抛 `PermissionError`，
 主机无法远程打开。它同样不暴露 Flash/NOR/NAND/NVM 写入、固件加载或任意
 地址写；每份输出都带 `flash_write_enabled=false` 等标志。
 

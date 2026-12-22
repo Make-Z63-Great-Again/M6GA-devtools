@@ -1534,7 +1534,7 @@ def _status_hints(status):
     if not status.get("attached", True):
         hints.append(
             "status.attached=false: verify debug_bridge.wlm is loaded, GATE.CFG enables Fenestra, "
-            "and USB Debug is enabled in the camera menu.")
+            "and Developer Mode is enabled in the camera menu.")
     modules = status.get("modules")
     if isinstance(modules, dict) and modules.get("total", 0) == 0:
         hints.append(
@@ -1567,7 +1567,7 @@ def _connection_hint(error):
     if "permission" in text or "access" in text or "claim" in text:
         return "Close applications that may own the camera and verify OS permission for the PTP interface."
     if "debug bridge" in text or "protocol" in text or "advertise" in text:
-        return "Confirm the C2.01 debug_bridge.wlm is loaded and both Fenestra and USB Debug are enabled."
+        return "Confirm the C2.01 debug_bridge.wlm is loaded and both Fenestra and Developer Mode are enabled."
     return "Run `z63-debug diagnose` and verify the USB connection, selected device and firmware build."
 
 

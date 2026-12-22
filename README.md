@@ -74,7 +74,7 @@ native resident entry，但仍须满足前像门禁、owner/generation 租约、
 ## Windows WPD and WinUSB transport
 
 Windows 下无论走 WPD 还是 WinUSB 驱动均可零外部依赖直连（严格只读、禁写
-Flash）；`c98c21e` 下 USB 调试需先在相机菜单显式启用。
+Flash）；需先在相机菜单显式开启 **「开发者模式」**（默认关，同时允许 USB 读写）。
 
 `host/ptp_wpd.py` uses `comtypes` when available and falls back to a pure
 standard-library `ctypes` COM vtable driver over Windows Portable Device
@@ -108,6 +108,7 @@ camera and reports `selected_backend` (`wpd`, `winusb` or null),
   `A:\FENESTRA\GATE.CFG` and, via `host/fenestra_devtools.py`, allow-listed
   files under `A:\FENESTRA\`. They are gated by attachment, preimage checks,
   whitelist and idempotent request IDs.
-- Card writes need the camera-side `Card write` gate (feature id `31`, default
-  off). Host `gate_set` rejects feature ids `>= 24`, so neither card write nor
-  the USB debug bridge (feature id `24`) can be enabled remotely.
+- Card writes are controlled by the merged camera-side Developer Mode switch
+  (default off; arms both debug bridge id `24` and card write id `31`). Host
+  `gate_set` rejects feature ids `>= 24`, so neither card write nor the USB
+  debug bridge (feature id `24`) can be enabled remotely.
