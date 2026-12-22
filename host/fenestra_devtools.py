@@ -68,7 +68,7 @@ def open_session(args, *, require_bridge=True):
                 device_index=args.device_index,
                 detach_kernel_driver=args.detach_kernel_driver,
             ))
-        client = Client(transport, timeout=min(30.0, max(3.0, args.timeout)))
+        client = Client(transport, timeout=min(300.0, max(3.0, args.timeout)))
         hello = client.hello()
         bridge = None
         if client.capabilities & (1 << (BRIDGE_OPERATION - 1)):
@@ -103,8 +103,6 @@ def _download_fenestra(bridge, name, dest, stat, *, force=False):
     dest.parent.mkdir(parents=True, exist_ok=True)
     size = int(stat["size"])
     expected_sha = str(stat["sha256"]).lower()
-    if size > FS_MAX_FILE_BYTES:
-        raise CardPtpError("FENESTRA fallback object exceeds 16 MiB limit")
     if dest.exists() and not force:
         if dest.stat().st_size == size and _sha256_file(dest) == expected_sha:
             return {"path": str(dest.resolve()), "bytes": size, "sha256": expected_sha,
@@ -124,15 +122,26 @@ def _download_fenestra(bridge, name, dest, stat, *, force=False):
                     break
                 digest.update(block)
     with part.open("ab" if resumed else "wb") as stream:
-        while offset < size:
-            block, total = bridge.card_read_range(name, offset, size - offset)
+        if hasattr(bridge, "card_read_stream"):
+            def _write_chunk(chunk):
+                nonlocal offset
+                stream.write(chunk)
+                digest.update(chunk)
+                offset += len(chunk)
+
+            _written, total = bridge.card_read_stream(name, _write_chunk, offset, size - offset)
             if total != size:
                 raise CardPtpError("FENESTRA read total changed")
-            if not block:
-                break
-            stream.write(block)
-            digest.update(block)
-            offset += len(block)
+        else:
+            while offset < size:
+                block, total = bridge.card_read_range(name, offset, size - offset)
+                if total != size:
+                    raise CardPtpError("FENESTRA read total changed")
+                if not block:
+                    break
+                stream.write(block)
+                digest.update(block)
+                offset += len(block)
     final_size = part.stat().st_size
     if final_size != size:
         raise CardPtpError(f"FENESTRA download size differs: {final_size} != {size}")
@@ -286,8 +295,6 @@ def command_put(args):
     if source.is_symlink() or not source.is_file():
         raise ValueError("input must be a regular, non-symlink file")
     payload = source.read_bytes()
-    if len(payload) > FS_MAX_FILE_BYTES:
-        raise ValueError("file exceeds 16 MiB per-file limit")
     validate_card_name(args.name)
     with open_session(args) as (transport, client, bridge, hello):
         status = _status_document(bridge)
@@ -405,7 +412,7 @@ def _diagnose_data(bridge):
     modules = bridge.modules()
     audit = {"available": False}
     try:
-        audit = bridge.card_audit(8192)
+        audit = bridge.card_audit()
         audit["available"] = True
     except Exception as exc:
         audit = {"available": False, "error": str(exc)}
@@ -484,12 +491,8 @@ def _parse_items(args):
         if local.is_symlink() or not local.is_file():
             raise ValueError(f"deploy input must be a regular non-symlink file: {local}")
         payload = local.read_bytes()
-        if len(payload) > FS_MAX_FILE_BYTES:
-            raise ValueError(f"deploy input exceeds per-file limit: {local}")
         total_bytes += len(payload)
         normalized.append((name, local, payload))
-    if total_bytes > FS_MAX_TOTAL_BYTES:
-        raise ValueError("deploy inputs exceed Fenestra total limit")
     return normalized
 
 

@@ -25,7 +25,7 @@ STANDARD_READ_OPS = frozenset((
 ))
 MAX_HANDLES = 100000
 MAX_STANDARD_OBJECT = 4 * 1024 * 1024 * 1024 - 1
-DEFAULT_CHUNK = 512 * 1024
+DEFAULT_CHUNK = 1024 * 1024
 
 
 class CardPtpError(RuntimeError):
@@ -154,8 +154,8 @@ class StandardCardReader:
     def __init__(self, transport, *, chunk_size=DEFAULT_CHUNK):
         if not hasattr(transport, "standard"):
             raise TypeError("transport must implement standard(opcode, params, payload, maximum)")
-        if not 4096 <= chunk_size <= 4 * 1024 * 1024:
-            raise ValueError("chunk_size must be 4096..4 MiB")
+        if chunk_size < 4096:
+            raise ValueError("chunk_size must be >= 4096")
         self.transport = transport
         self.chunk_size = chunk_size
         self._partial_supported = None

@@ -80,10 +80,13 @@ class MockFdbgV2Server:
         self.sessions = {}
         self.next_sid = 1
         self.write_enabled = True
+        self.bulk_chunk = None  # None simulates a legacy 512 B camera endpoint
+        self.negotiated_chunk = cli.FS_CHUNK
+        self.ptp_limit = 1024
 
     def hello(self):
         return (
-            struct.pack("<4sIQ4I", b"FXP2", 2, 0x123456789, 1024, 515, 201, 1)
+            struct.pack("<4sIQ4I", b"FXP2", 2, 0x123456789, self.ptp_limit, 515, 201, 1)
             + struct.pack("<I", 0) + struct.pack("<I", 4)
             + b"Z6III".ljust(24, b"\0")
         )
@@ -171,6 +174,18 @@ class MockFdbgV2Server:
             if self.corrupt_read_crc_at is not None and self.read_calls == self.corrupt_read_crc_at:
                 crc ^= 0x1
             return self._reply(op, req_id, 0, struct.pack("<4I", address, len(chunk), len(blob), crc) + chunk)
+        if op == cli.FS_CAPS:
+            if self.bulk_chunk is None:
+                return self._reply(op, req_id, 3)  # unsupported (legacy camera/plugin)
+            granted = max(cli.FS_CHUNK, min(arg0 or cli.FS_CHUNK, self.bulk_chunk))
+            self.negotiated_chunk = granted
+            pl = (granted + 128 + 63) & ~63 if granted > cli.FS_CHUNK else 1024
+            self.ptp_limit = pl
+            flags = cli.FS_CAPS_FLAG_UNBOUNDED_READ
+            if granted > cli.FS_CHUNK:
+                flags |= (cli.FS_CAPS_FLAG_READ_BULK | cli.FS_CAPS_FLAG_WRITE_BULK |
+                          cli.FS_CAPS_FLAG_DIAG_AUDIT_BULK)
+            return self._reply(op, req_id, 0, struct.pack("<4I", granted, pl, flags, 0))
         if op == cli.FS_WRITE_BEGIN:
             size, crc, mode, name_len, _res, sha, raw_name = struct.unpack("<QIIII32s48s", payload)
             name = raw_name[:name_len].decode("ascii")
@@ -180,7 +195,7 @@ class MockFdbgV2Server:
                 "name": name, "size": size, "crc": crc, "sha": sha,
                 "mode": mode, "buf": bytearray(),
             }
-            return self._reply(op, req_id, 0, struct.pack("<4I", sid, cli.FS_CHUNK, 1, 0))
+            return self._reply(op, req_id, 0, struct.pack("<4I", sid, self.negotiated_chunk, 1, 0))
         if op == cli.FS_WRITE_CHUNK:
             self.write_chunk_calls += 1
             if self.drop_write_chunk is not None and self.write_chunk_calls == self.drop_write_chunk:
@@ -458,18 +473,17 @@ class DevtoolFastIoCompatTests(unittest.TestCase):
             "AUDIT.LOG",
             "PORTS/../GATE.CFG",
             "CON.WLM",
-            "sub/a.CFG",
-            "evil.exe",
-            "noext",
             "x" * 45 + ".WLM",
             "bad name.CFG",
+            "a.TXT:stream",
         )
         before = len(self.server.requests)
         for name in bad_paths:
             with self.assertRaises(ValueError, msg=name):
                 self.bridge.card_write(name, b"x")
-        with self.assertRaises(ValueError):
-            self.bridge.card_write("GATE.CFG", b"x" * (cli.FS_MAX_FILE_BYTES + 1))
+        # Full A:\FENESTRA\ subtree is writable (matches M6GA-Fenestra card_fs policy).
+        for ok_name in ("LUTS/FUJI.CUBE", "sub/a.CFG", "CUSTOM.DAT"):
+            self.assertEqual(cli.validate_card_name(ok_name), ok_name.encode("ascii"))
         self.assertEqual(len(self.server.requests), before)
 
         for cmd in ("flash-write", "nor-erase", "nand-write", "write-memory"):
@@ -478,6 +492,83 @@ class DevtoolFastIoCompatTests(unittest.TestCase):
             self.assertFalse(doc["accepted"])
             self.assertFalse(doc["flash_write"])
             self.assertEqual(len(self.server.requests), before)
+
+    def test_bulk_negotiation_boundary_sizes_and_mixed_versions(self):
+        # 1. New host + new camera negotiates 32 KiB chunks.
+        self.server.bulk_chunk = 32768
+        self.server.negotiated_chunk = cli.FS_CHUNK
+        self.server.read_calls = 0
+        self.server.write_chunk_calls = 0
+        self.bridge.hello()
+        data, total = self.bridge.card_read("GATE.CFG")
+        self.assertEqual(total, 66000)
+        self.assertEqual(data, self.server.files["GATE.CFG"])
+        self.assertEqual(self.bridge.fs_chunk, 32768)
+        self.assertTrue(self.bridge.unbounded_read)
+        # 66,000 bytes / 32,768 = 3 round trips (vs 129 at 512 B)
+        self.assertEqual(self.server.read_calls, 3)
+
+        # 20,000-byte write uses a single FS_WRITE_CHUNK round trip.
+        payload20 = bytes((i * 29 + 5) & 0xFF for i in range(20000))
+        self.bridge.card_write("PORTS/BULK20.BIN", payload20)
+        self.assertEqual(self.server.files["PORTS/BULK20.BIN"], payload20)
+        self.assertEqual(self.server.write_chunk_calls, 1)
+
+        # 2. Boundary file sizes: 0, 1, 511, 512, 513, 32767, 32768, 32769, 66000.
+        for size in (0, 1, 511, 512, 513, 32767, 32768, 32769, 66000):
+            blob = bytes((i * 7 + size) & 0xFF for i in range(size))
+            fname = f"PORTS/B{size}.BIN"
+            self.bridge.card_write(fname, blob)
+            got, got_total = self.bridge.card_read(fname)
+            self.assertEqual(got_total, size, msg=size)
+            self.assertEqual(got, blob, msg=size)
+
+        # 3. New host + legacy camera (FS_CAPS -> UNSUPPORTED) falls back to 512 B.
+        legacy_server = MockFdbgV2Server()
+        legacy_server.bulk_chunk = None
+        legacy_client = Client(legacy_server)
+        legacy_bridge = cli.DebugBridgeClient(legacy_client)
+        legacy_bridge.hello()
+        got, total = legacy_bridge.card_read("GATE.CFG")
+        self.assertEqual(total, 66000)
+        self.assertEqual(got, legacy_server.files["GATE.CFG"])
+        self.assertEqual(legacy_bridge.fs_chunk, 512)
+        self.assertEqual(legacy_server.read_calls, 129)
+
+        # 4. Legacy host (never sends FS_CAPS) + new camera stays on 512 B cleanly.
+        new_server = MockFdbgV2Server()
+        new_server.bulk_chunk = 32768
+        new_server.negotiated_chunk = cli.FS_CHUNK
+        old_host_bridge = cli.DebugBridgeClient(Client(new_server), max_chunk=512)
+        old_host_bridge.hello()
+        got, _ = old_host_bridge.card_read("GATE.CFG")
+        self.assertEqual(got, new_server.files["GATE.CFG"])
+        self.assertEqual(new_server.read_calls, 129)
+        old_host_bridge.card_write("PORTS/OLDHOST.BIN", b"A" * 1500)
+        self.assertEqual(new_server.write_chunk_calls, 3)
+
+        # 5. Mid-transfer disconnect during bulk write aborts cleanly and keeps original intact.
+        orig = bytes(range(256)) * 200  # 51,200 bytes (> 1 bulk chunk)
+        self.bridge.card_write("PORTS/KEEP.BIN", orig)
+        self.server.write_chunk_calls = 0
+        self.server.drop_write_chunk = 2
+        with self.assertRaisesRegex(RuntimeError, "USB disconnected"):
+            self.bridge.card_write("PORTS/KEEP.BIN", b"Z" * 51200)
+        self.assertEqual(self.server.files["PORTS/KEEP.BIN"], orig)
+        self.server.drop_write_chunk = None
+
+        # 6. Unbounded read streams > 16 MiB without hitting a client cap.
+        big_size = 17 * 1024 * 1024
+        self.server.files["BIG.BIN"] = b"\x5A" * big_size
+        self.client = Client(self.server)
+        self.bridge = cli.DebugBridgeClient(self.client)
+        self.bridge.hello()
+        total_seen = 0
+        got_len, reported = self.bridge.card_read_stream(
+            "BIG.BIN", lambda chunk: None)
+        self.assertEqual(got_len, big_size)
+        self.assertEqual(reported, big_size)
+        del total_seen
 
     def test_winusb_and_wpd_transport_selection(self):
         nikon_path = r"\\?\usb#vid_04b0&pid_0454#serial#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
