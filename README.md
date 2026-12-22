@@ -72,7 +72,7 @@ native resident entry，但仍须满足前像门禁、owner/generation 租约、
 ## Windows WPD and WinUSB transport
 
 Windows 下无论走 WPD 还是 WinUSB 驱动均可零外部依赖直连（严格只读、禁写
-Flash）；`c98c21e` 下 USB 调试需先在相机菜单显式启用。
+Flash）；需先在相机菜单显式开启 **「开发者模式」**（默认关，同时允许 USB 读写）。
 
 `host/ptp_wpd.py` uses `comtypes` when available and falls back to a pure
 standard-library `ctypes` COM vtable driver over Windows Portable Device
@@ -85,10 +85,13 @@ camera and reports `selected_backend` (`wpd`, `winusb` or null),
 
 ## Safety boundary
 
-- No Flash, NOR or NAND write/erase is implemented. The wire protocol denies
-  `WRITE_MEMORY`, `FLASH_WRITE/ERASE`, `NOR_WRITE/ERASE` and
-  `NAND_WRITE/ERASE`; CLI commands with those names return exit code 2 before
-  opening USB/PTP.
+- No Flash, NOR or NAND write/erase is implemented. FDBG v2 defines no such
+  opcode: `WRITE_MEMORY(9)` is the only reserved write opcode and is always
+  denied, while opcodes `17..35` are the read-only/controlled FDBG v2
+  extensions (`GATE_*`, `DIAG_*`, `FLAG_CLEAR`, `FS_*`, `UI_*`). The 7 CLI
+  command names in `FORBIDDEN_COMMANDS` (`write-memory`, `flash-write/erase`,
+  `nor-write/erase`, `nand-write/erase`) return exit code 2 before opening
+  USB/PTP; every other subcommand is classified as read-only or controlled.
 - The debug bridge exposes no arbitrary memory write, internal NVM write,
   firmware loading, shell or generic native-call command; plugin and Port
   capability policy is defined separately above.
@@ -99,6 +102,11 @@ camera and reports `selected_backend` (`wpd`, `winusb` or null),
   `menu`, `diagnose`, `watch`, `tail-log`, `dashboard`) are read-only. RAM reads
   are bounded to the C2.01 DDR window and probe each touched 4 KiB page.
 - Controlled mutations are limited to whitelisted remote keys, module runtime
-  pause/resume/health smoke, a 256-byte debug scratch buffer and the card file
-  `A:\FENESTRA\GATE.CFG`. They are gated by attachment, preimage checks,
+  pause/resume/health smoke, a 256-byte debug scratch buffer, the card file
+  `A:\FENESTRA\GATE.CFG` and, via `host/fenestra_devtools.py`, allow-listed
+  files under `A:\FENESTRA\`. They are gated by attachment, preimage checks,
   whitelist and idempotent request IDs.
+- Card writes are controlled by the merged camera-side Developer Mode switch
+  (default off; arms both debug bridge id `24` and card write id `31`). Host
+  `gate_set` rejects feature ids `>= 24`, so neither card write nor the USB
+  debug bridge (feature id `24`) can be enabled remotely.

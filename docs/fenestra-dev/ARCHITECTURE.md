@@ -92,9 +92,11 @@ RAM 探针。协议 v2 支持白名单按键、模块健康测试、256 B 调试
 **红线：严禁写 Flash/NOR/NAND，严禁任意地址写内存，严禁刷机或写内部 NVM。**
 协作者可以运行 QEMU、正常提交或推送代码，并可在自己的测试卡上部署
 `A:\FENESTRA\` 卡文件（先做 dry-run）；本仓库的自动化检查不触摸任何卡。
-`WRITE_MEMORY`、
-`FLASH_WRITE/ERASE`、`NOR_WRITE/ERASE`、`NAND_WRITE/ERASE` 在 CLI 和
-线协议两层都必须拒绝。详细命令与 `--json` 样例见
+CLI 层按命令名硬拒 `FORBIDDEN_COMMANDS` 的 7 项（`write-memory`、
+`flash-write/erase`、`nor-write/erase`、`nand-write/erase`，打开 USB 前退出
+2）；线协议层 `WRITE_MEMORY(9)` 永久 `denied`，且 FDBG v2 没有为
+Flash/NOR/NAND 定义 opcode——编号 `17..35` 已是 `GATE_*`、`DIAG_*`、
+`FLAG_CLEAR`、`FS_*`、`UI_*` 扩展。详细命令与 `--json` 样例见
 [debug bridge 指南](../z63-debug-bridge.md)。
 
 ## 目录地图

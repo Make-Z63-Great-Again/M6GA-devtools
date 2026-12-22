@@ -5,9 +5,11 @@ import io
 import json
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "host"))
@@ -78,6 +80,60 @@ class PublicDevtoolsTests(unittest.TestCase):
         self.assertGreaterEqual(len(samples), 2)
         for sample in samples:
             self.assertIsInstance(json.loads(sample), dict)
+
+    def test_fdbg_v2_opcode_contract_and_command_classification(self):
+        expected = dict(zip(range(17, 36), (
+            "GATE_GET", "GATE_SET", "DIAG_DUMP", "DIAG_READ", "FLAG_CLEAR",
+            "FS_STAT", "FS_READ_CHUNK", "FS_WRITE_BEGIN", "FS_WRITE_CHUNK",
+            "FS_WRITE_COMMIT", "FS_WRITE_ABORT", "UI_TAP", "UI_GOTO",
+            "UI_STATE", "FS_LIST", "FS_DELETE", "FS_BACKUPS", "FS_ROLLBACK",
+            "FS_AUDIT")))
+        self.assertEqual({name: getattr(cli, name) for name in expected.values()},
+                         {name: code for code, name in expected.items()})
+        self.assertEqual(cli.WRITE_MEMORY, 9)
+        self.assertFalse(set(expected) & cli.V1_OPERATIONS)
+
+        import fenestra_devtools as devtools
+        self.assertEqual(devtools.REQUIRED_PROTOCOL, cli.PROTOCOL_VERSION)
+        self.assertEqual(devtools.BRIDGE_FEATURE_ID, 24)
+        self.assertEqual(devtools.CARD_WRITE_FEATURE_ID, 31)
+        self.assertEqual(devtools.CARD_WRITE_FEATURE_ID, cli.FS_LIST)
+
+        source = (ROOT / "host/z63_debug_cli.py").read_text(encoding="utf-8")
+        match = re.search(r"choices=sorted\(FORBIDDEN_COMMANDS \| \{(.*?)\}\)\)", source, re.S)
+        choices = set(re.findall(r'"([a-z0-9-]+)"', match.group(1))) | cli.FORBIDDEN_COMMANDS
+        self.assertEqual(choices - cli.READ_ONLY_COMMANDS - cli.FORBIDDEN_COMMANDS,
+                         {"trigger", "key", "toggle", "run-test", "config-set",
+                          "probe-write", "pipeline", "dashboard"})
+        self.assertFalse(cli.READ_ONLY_COMMANDS - choices)
+
+        with mock.patch.object(cli.DebugBridgeClient, "_exchange") as exchange:
+            bridge = cli.DebugBridgeClient.__new__(cli.DebugBridgeClient)
+            bridge.protocol_version = cli.PROTOCOL_VERSION
+            bridge.next_request = 0
+            def echo(version, operation, request_id, arg0, address, arg1, data):
+                reply = b"FDBR" + struct.pack("<HHIIIIII", version, operation, request_id,
+                                             0, 24, 1, 0, 0) + bytes(24)
+                return (reply,) + struct.unpack_from("<4sHHIIIIII", reply)
+            exchange.side_effect = echo
+            for feature_id in (24, 31):
+                bridge.gate_get(feature_id)
+                with self.assertRaises(ValueError):
+                    bridge.gate_set(feature_id, True)
+            with self.assertRaises(ValueError):
+                bridge.gate_get(32)
+        self.assertEqual([call.args[1] for call in exchange.call_args_list],
+                         [cli.GATE_GET, cli.GATE_GET])
+        self.assertEqual([call.args[3] for call in exchange.call_args_list], [24, 31])
+
+        for relative in ("README.md", "docs/z63-debug-bridge.md",
+                         "docs/fenestra-dev/ARCHITECTURE.md"):
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"FLASH_WRITE/ERASE\(17/18\)", relative)
+        for relative in ("README.md", "docs/z63-debug-bridge.md",
+                         "docs/DEBUG-CLI-QUICKSTART.md"):
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn("feature id `31`", text, relative)
 
 
 if __name__ == "__main__":
