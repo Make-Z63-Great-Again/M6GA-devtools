@@ -104,8 +104,13 @@ class PublicDevtoolsTests(unittest.TestCase):
         choices = set(re.findall(r'"([a-z0-9-]+)"', match.group(1))) | cli.FORBIDDEN_COMMANDS
         self.assertEqual(choices - cli.READ_ONLY_COMMANDS - cli.FORBIDDEN_COMMANDS,
                          {"trigger", "key", "toggle", "run-test", "config-set",
-                          "probe-write", "pipeline", "dashboard"})
+                          "probe-write", "pipeline", "dashboard",
+                          "gate-set", "diag-read", "flag-clear",
+                          "card-put", "card-delete", "card-rollback",
+                          "ui-key", "ui-tap", "ui-goto"})
         self.assertFalse(cli.READ_ONLY_COMMANDS - choices)
+        self.assertEqual(cli.PLUGIN_RESULTS, 36)
+        self.assertNotIn(cli.PLUGIN_RESULTS, cli.V1_OPERATIONS)
 
         with mock.patch.object(cli.DebugBridgeClient, "_exchange") as exchange:
             bridge = cli.DebugBridgeClient.__new__(cli.DebugBridgeClient)

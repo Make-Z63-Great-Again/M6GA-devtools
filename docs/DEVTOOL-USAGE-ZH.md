@@ -1,0 +1,70 @@
+# Fenestra Z6III DevTool 使用说明（电脑端）
+
+本工具通过 USB/PTP（Windows 支持 WPD 与 WinUSB 双通道自动回退，Linux/macOS 支持 PyUSB/libusb）连接 Nikon Z6III（C 2.01），用于只读诊断及 `A:\FENESTRA\` 白名单范围内的受控文件操作。**不支持也不暴露 Flash/NOR/NAND/NVM 写入或刷固件命令。**
+
+## 1. 怎么连接
+
+1. 相机开机并进入 **扩展功能 > 系统**，手动开启 **开发者模式 / USB Debug**（每次重启默认关闭）。
+2. 如需通过 `card-put`、`card-delete`、`card-rollback` 写卡，须在相机端同步开启写卡开关（feature id `31`，默认关闭，电脑端无法远程开启）。
+3. 用 USB 数据线直连电脑，一次只连接一台相机，并关闭会抢占 PTP 接口的软件（如相册导入、厂商联机工具）。
+4. 先跑只读通道诊断，确认识别到的后端（`selected_backend` 为 `wpd` 或 `winusb`）：
+
+```powershell
+# PowerShell（默认输出 JSON）
+python -B host\z63_debug_cli.py diagnose --json
+python -B host\z63_debug_cli.py status --json
+```
+
+- Windows 若安装原厂/系统 MTP 驱动，优先走 **WPD** 通道；若绑定了 WinUSB 驱动（WPD 枚举不到 Nikon 接口），会自动回退到 **WinUSB** 通道，无需手动切换。
+- Linux / macOS 走 `ptp_usb.py`（PyUSB/libusb）；如需卸载内核驱动，可加 `--detach-kernel-driver`。
+
+## 2. 常用命令
+
+所有命令均输出 JSON，成功信封包含 `command`、`protocol`、`command_is_read_only`、`result` 以及全为 `false` 的安全标志。
+
+| 场景 | 命令 | 分类 | 说明 |
+|---|---|---|---|
+| 通道诊断 | `diagnose --json` | 只读 | 不打开相机，检查 WPD 与 WinUSB 可用性 |
+| 桥状态 | `status --json` | 只读 | 查协议版本、`write_enabled`、`attached`、`preimage_ok` |
+| 列根目录 | `card-list` | 只读 | 分页读取 `A:\FENESTRA\`（每页 8 条） |
+| 列子目录 | `card-list --name PORTS` | 只读 | 仅支持单级目录名（`<= 12` ASCII 字符，不含 `/` 或 `\`） |
+| 下载文件 | `card-get --name GATE.CFG --output .\GATE.CFG` | 只读 | 按 512 B 分块校验 CRC32；不覆盖已有本地文件 |
+| 上传文件 | `card-put --name PORTS/NEW.BIN --input .\NEW.BIN` | 受控写 | 自动先备份旧文件，分块写入后提交并校验 SHA-256，失败自动回滚 |
+| 删除文件 | `card-delete --name PORTS/NEW.BIN` | 受控写 | 删除前由相机端自动备份 |
+| 查看备份 | `card-backups --name PORTS/NEW.BIN` | 只读 | 分页查询相机端备份列表 |
+| 回滚文件 | `card-rollback --name PORTS/NEW.BIN` | 受控写 | 从备份恢复文件并返回校验信息 |
+| 读诊断日志 | `diag-read` / `diag-read --dump` | 受控 | 不带 `--dump` 只读现有 `DIAG.TXT`；带 `--dump` 会先让相机写卡导出 |
+| 插件启动结果 | `plugin-results --page-size 8` | 只读 | 分页查询各 `.wlm` 启动阶段、耗时与失败原因 |
+| 审计日志 | `card-audit` | 只读 | 读取相机端操作审计日志 |
+
+> 写入范围限制：`card-put` / `card-delete` 仅允许 `A:\FENESTRA\` 根目录及 `FONTS`、`PORTS`、`SND`、`PLUGINS` 子目录下的白名单扩展名（`.cfg/.txt/.log/.bin/.wlm/.hif/.jsn/.json/.nor/.0/.1/.wav`），ASCII 路径 `< 48` 字节；`BACKUP/`、`AUDIT.LOG`、`..`、盘符路径及保留设备名（`CON`/`NUL`/`COM1` 等）一律拒绝。
+
+## 3. 已知速度（真机实测参考）
+
+受限于 FDBG v2 单帧块大小（512 B）与逐块往返校验，当前真机参考耗时如下：
+
+- **列目录（`card-list`）**：约 **1.8 秒**
+- **读文件（`card-get`，66 KB）**：约 **14 秒**
+- **写文件（`card-put`，20 KB）**：约 **9 秒**
+
+建议单次操作适当留足 `--timeout`（默认 5 秒，最大 300 秒）。大文件读写期间不要拔线或操作相机菜单。
+
+## 4. 出错怎么办
+
+| 现象 / 错误码 | 原因与处理 |
+|---|---|
+| `selected_backend: null` | 未检测到可用的 WPD 或 WinUSB Nikon 接口；检查数据线、相机开机状态、是否被其他软件占用 |
+| `not_ready(8)` | 卡未挂载或启动未就绪；查 `status`，等待就绪后再试，不要循环重试写操作 |
+| `denied(5)` | USB Debug 未开启、写卡开关（feature id `31`）未开或路径越界；在相机菜单手动开启后再试 |
+| `integrity(4)` | 数据/协议校验失败或旧版客户端与新插件帧号不兼容；请确认使用本仓库 `host/z63_debug_cli.py`（已兼容 FXP2 job id 回显） |
+| `bounds(6)` | 偏移或长度超出协议范围；检查文件名与大小（单文件上限 16 MiB） |
+| `stale(7)` / `reply identity differs` | 响应与本次请求编号不匹配或会话过期；断开重连，不要盲目重试非幂等写命令 |
+| `no_space(9)` | 存储空间不足；清理空间或换卡后再写 |
+| `low_power(10)` | 相机电量过低，禁止写入；充电或换满电电池 |
+| `rollback_failed(11)` | 回滚失败；立即停止写入，保留输出并断电取卡检查 |
+| `not_found(12)` | 目标文件或目录不存在；先用 `card-list` 确认路径 |
+| `timeout(13)` | 等待相机响应超时；适当加大 `--timeout`，若写入途中超时请先用 `card-stat` / `card-audit` 核对状态 |
+| 传一半断开（`USB disconnected`） | 若相机端在分块/提交时返回协议错误，`card-put` 会自动发 `FS_WRITE_ABORT` 清理会话；若 USB 传输中断，客户端保留未决任务不盲重试，半残内容不会提交；`card-get` 不会留下半残 `--output` 文件；重连后再核对状态并重跑 |
+| `--output must not already exist` | 工具拒绝覆盖已有本地文件；请换一个新文件名 |
+| `preimage_ok: false` | 安全门禁失败（fail-closed）；立即停止所有操作并保留完整输出 |
+| 退出码 `2` 且 `accepted: false` | 触发禁用命令保护（`flash-write`/`nor-erase`/`nand-write`/`write-memory`），打开 USB 前已直接拒绝 |

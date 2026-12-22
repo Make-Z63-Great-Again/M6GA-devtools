@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import struct
 import sys
 import time
@@ -67,6 +68,7 @@ FS_DELETE = 32
 FS_BACKUPS = 33
 FS_ROLLBACK = 34
 FS_AUDIT = 35
+PLUGIN_RESULTS = 36
 V1_OPERATIONS = frozenset((STATUS, REGISTERS, READ_MEMORY, MODULES, LOGS, MENU, TRIGGER))
 
 GATE_MASTER = 0xFFFFFFFF
@@ -86,6 +88,7 @@ CARD_ALLOWED_EXTS = (
     ".cfg", ".txt", ".log", ".bin", ".wlm", ".hif", ".jsn", ".json",
     ".nor", ".0", ".1", ".wav",
 )
+CARD_DIR_MAX = 12  # FS_LIST payload limit in FDBG v2
 UI_NORM_MAX = 10000
 UI_ACTIONS = {"tap": 0, "press": 1, "release": 2}
 UI_PAGE_ALIASES = {
@@ -174,6 +177,16 @@ def _card_readable_name_valid(name, *, backup=False):
             all(ch.isascii() and ch.isalnum() for ch in ext))
 
 
+def _card_dir_valid(dir_name):
+    if not isinstance(dir_name, str):
+        return False
+    if not dir_name:
+        return True
+    if len(dir_name) > CARD_DIR_MAX or "/" in dir_name or "\\" in dir_name:
+        return False
+    return _card_segment_valid(dir_name)
+
+
 def parse_ui_page(text):
     key = str(text).strip().lower()
     if key in UI_PAGE_ALIASES:
@@ -190,6 +203,11 @@ STATUS_NAMES = {
     6: "bounds",
     7: "stale",
     8: "not_ready",
+    9: "no_space",
+    10: "low_power",
+    11: "rollback_failed",
+    12: "not_found",
+    13: "timeout",
 }
 REGISTER_NAMES = (
     "CurrentEL", "DAIF", "TTBR0_EL1", "TTBR1_EL1", "TCR_EL1",
@@ -197,6 +215,10 @@ REGISTER_NAMES = (
 )
 TRIGGER_ACTIONS = {"selftest": 1, "ui-refresh": 2, "ui_refresh": 2}
 PHASE_NAMES = ("loading", "active", "finished", "stopped", "fault")
+PLUGIN_STAGE_NAMES = ("undecided", "create_failed", "isolated", "entered")
+PLUGIN_FAIL_NAMES = ("none", "scope_memory", "worker_memory", "task_create", "task_resume", "budget", "other")
+FX_RESULT_NAMES = ("ok", "argument", "state", "capability", "budget", "busy", "stale", "timeout", "io",
+                   "bounds", "integrity", "close", "empty", "interrupted")
 KEY_CODES = {
     "up": 1, "down": 2, "left": 3, "right": 4,
     "ok": 5, "menu": 6, "back": 7,
@@ -241,7 +263,9 @@ class DebugBridgeClient:
         if protocol not in (None, PROTOCOL_VERSION_V1, PROTOCOL_VERSION):
             raise ValueError("debug bridge protocol must be 1, 2 or None")
         self.client = client
-        self.next_request = 0
+        # The on-card worker replays by request id across host processes, so a
+        # fixed start would collide with the previous command's cached frame.
+        self.next_request = secrets.randbelow(0xFFFFFFFF)
         self.protocol_version = PROTOCOL_VERSION if protocol is None else protocol
 
     def hello(self):
@@ -260,6 +284,10 @@ class DebugBridgeClient:
             raise ValueError("short debug bridge reply")
         magic, echoed_ver, echoed, echoed_id, status, length, flags, sequence, reserved = \
             struct.unpack_from("<4sHHIIIIII", reply)
+        # Shipped debug_bridge.wlm echoes the enclosing FXP2 job id instead of the
+        # FDBG one. parse_response() already matched that id to this job.
+        if echoed_id != request_id and echoed_id == getattr(self.client, "last_id", None):
+            echoed_id = request_id
         return reply, magic, echoed_ver, echoed, echoed_id, status, length, flags, sequence, reserved
 
     def _request(self, operation, *, arg0=0, address=0, arg1=0, data=b""):
@@ -448,6 +476,48 @@ class DebugBridgeClient:
             if not count or cursor >= total:
                 break
         return {"total": total or 0, "modules": entries}
+
+    def plugin_results(self, page_size=8):
+        """Startup outcome per plugin (stage/result/elapsed_ms/fail), paged like modules."""
+        if not 1 <= page_size <= 8:
+            raise ValueError("plugin result page size must be 1..8")
+        cursor = 0
+        entries = []
+        total = None
+        while True:
+            data, _ = self._request(PLUGIN_RESULTS, arg0=cursor, arg1=page_size)
+            if len(data) < 8:
+                raise ValueError("short plugin result page")
+            page_total, count = struct.unpack_from("<II", data, 0)
+            if total is None:
+                total = page_total
+            if total != page_total or count > page_size or len(data) != 8 + count * 48:
+                raise ValueError("plugin result page geometry differs")
+            for index in range(count):
+                record = data[8 + index * 48:8 + (index + 1) * 48]
+                name = record[:16].split(b"\0", 1)[0].decode("ascii", "replace")
+                stage, result, phase, elapsed_ms, fail_kind, requested, native, created = \
+                    struct.unpack_from("<8I", record, 16)
+                entries.append({
+                    "index": cursor + index,
+                    "file": name,
+                    "stage": stage,
+                    "stage_name": PLUGIN_STAGE_NAMES[stage] if stage < len(PLUGIN_STAGE_NAMES) else "unknown",
+                    "result": result,
+                    "result_name": FX_RESULT_NAMES[result] if result < len(FX_RESULT_NAMES) else "unknown",
+                    "phase": phase,
+                    "phase_name": PHASE_NAMES[phase] if phase < len(PHASE_NAMES) else "unknown",
+                    "elapsed_ms": elapsed_ms,
+                    "fail_kind": fail_kind,
+                    "fail_kind_name": PLUGIN_FAIL_NAMES[fail_kind] if fail_kind < len(PLUGIN_FAIL_NAMES) else "unknown",
+                    "requested": requested,
+                    "native": native,
+                    "created": created,
+                })
+            cursor += count
+            if not count or cursor >= total:
+                break
+        return {"total": total or 0, "plugins": entries}
 
     def logs(self, after=0, count=8, all_records=False):
         if type(after) is not int or not 0 <= after < 1 << 64:
@@ -900,10 +970,8 @@ class DebugBridgeClient:
         return self.card_read_range(name, 0, max_bytes)
 
     def card_list(self, dir_name=""):
-        if dir_name:
-            if "/" in dir_name or "\\" in dir_name or dir_name.upper() not in (
-                    *CARD_ALLOWED_DIRS, "BACKUP"):
-                raise ValueError(f"invalid card directory: {dir_name!r}")
+        if dir_name and not _card_dir_valid(dir_name):
+            raise ValueError(f"invalid card directory: {dir_name!r}")
         raw_dir = dir_name.encode("ascii")
         cursor = 0
         entries = []
@@ -1391,6 +1459,8 @@ def forbidden_command(name):
 READ_ONLY_COMMANDS = {
     "diagnose", "doctor", "smoke", "status", "registers", "read", "modules",
     "logs", "menu", "config-get", "probe-read", "watch", "tail-log",
+    "gate-get", "card-stat", "card-get", "card-list", "card-backups",
+    "card-audit", "ui-state", "plugin-results",
 }
 
 
@@ -2162,7 +2232,11 @@ def main(argv=None):
         "status", "registers", "read", "modules", "logs", "menu", "trigger",
         "key", "toggle", "run-test", "config-get", "config-set",
         "probe-read", "probe-write", "pipeline", "diagnose", "doctor", "smoke",
-        "watch", "tail-log", "dashboard"}))
+        "watch", "tail-log", "dashboard",
+        "gate-get", "gate-set", "diag-read", "flag-clear",
+        "card-stat", "card-get", "card-put", "card-list", "card-delete",
+        "card-backups", "card-rollback", "card-audit",
+        "ui-key", "ui-tap", "ui-goto", "ui-state", "plugin-results"}))
     parser.add_argument("--address", type=lambda value: int(value, 0))
     parser.add_argument("--length", type=lambda value: int(value, 0), default=256)
     parser.add_argument("--output", type=Path)
@@ -2181,6 +2255,22 @@ def main(argv=None):
     parser.add_argument("--value", type=lambda value: int(value, 0))
     parser.add_argument("--offset", type=lambda value: int(value, 0))
     parser.add_argument("--hex", dest="hex_text")
+    parser.add_argument("--feature", default="master",
+                        help="gate-get: feature id 1..31 or master; gate-set: 1..23 or master")
+    parser.add_argument("--persist", action="store_true",
+                        help="gate-set: persist change to GATE.CFG")
+    parser.add_argument("--dump", action="store_true",
+                        help="diag-read: trigger DIAG.TXT export before reading")
+    parser.add_argument("--backup", action="store_true",
+                        help="flag-clear: back up B_236BBD.FLG to .BAK before delete")
+    parser.add_argument("--name", help="card-stat/card-get/card-put/card-delete/card-rollback/card-list/card-backups: path inside A:\\FENESTRA\\")
+    parser.add_argument("--input", dest="input_path", type=Path,
+                        help="card-put: local source file path")
+    parser.add_argument("--x", type=int, help="ui-tap: normalized X (0..10000)")
+    parser.add_argument("--y", type=int, help="ui-tap: normalized Y (0..10000)")
+    parser.add_argument("--tap-action", choices=sorted(UI_ACTIONS), default="tap",
+                        help="ui-tap: tap/press/release")
+    parser.add_argument("--page", help="ui-goto: setup/fenestra/h265/nraw/desqueeze or page id")
     parser.add_argument("--json", action="store_true",
                         help="emit deterministic JSON (the default; explicit for wrappers)")
     parser.add_argument("--keys", help="comma-separated whitelist keys for pipeline")
@@ -2229,10 +2319,27 @@ def main(argv=None):
             parser.error(f"read requires --length 1..{MAX_CLI_READ} within uint64")
         if args.output is not None and (args.output.exists() or args.output.is_symlink()):
             parser.error("--output must not already exist")
+    elif args.command == "card-get":
+        if not args.name:
+            parser.error("card-get requires --name")
+        if args.output is not None and (args.output.exists() or args.output.is_symlink()):
+            parser.error("--output must not already exist")
+    elif args.command == "card-list":
+        if args.name is not None and ("/" in args.name or "\\" in args.name):
+            parser.error("card-list --name is a single directory name")
+    elif args.command == "card-delete":
+        if not args.name:
+            parser.error("card-delete requires --name")
+    elif args.command == "card-backups":
+        if args.output is not None:
+            parser.error("--output is not valid with card-backups")
+    elif args.command == "card-rollback":
+        if not args.name:
+            parser.error("card-rollback requires --name")
     elif args.address is not None or args.output is not None:
-        parser.error("--address/--output are only valid with read")
-    if args.command != "modules" and args.page_size != 8:
-        parser.error("--page-size is only valid with modules")
+        parser.error("--address/--output are only valid with read (or --output with card-get)")
+    if args.command not in ("modules", "plugin-results") and args.page_size != 8:
+        parser.error("--page-size is only valid with modules or plugin-results")
     if args.command not in ("logs", "tail-log") and args.after:
         parser.error("--after is only valid with logs or tail-log")
     if args.command != "logs" and (args.count != 8 or args.all_records):
@@ -2242,22 +2349,51 @@ def main(argv=None):
             parser.error("--after must be a uint64 log cursor (0..18446744073709551615)")
         if not 1 <= args.count <= 8:
             parser.error("--count must be 1..8 (use --all to fetch all buffered log records)")
-    if args.command == "modules" and not 1 <= args.page_size <= 8:
+    if args.command in ("modules", "plugin-results") and not 1 <= args.page_size <= 8:
         parser.error("--page-size must be 1..8")
     if args.command != "trigger" and (args.action != "selftest" or args.no_wait):
         parser.error("--action/--no-wait are only valid with trigger")
-    if args.command == "key" and args.code is None:
-        parser.error("key requires --code")
-    if args.command != "key" and args.code is not None:
-        parser.error("--code is only valid with key")
+    if args.command in ("key", "ui-key") and args.code is None:
+        parser.error(f"{args.command} requires --code")
+    if args.command not in ("key", "ui-key") and args.code is not None:
+        parser.error("--code is only valid with key/ui-key")
     if args.command == "toggle":
         if not args.module or args.state is None:
             parser.error("toggle requires --module and --state")
+    elif args.command == "gate-set":
+        if args.state is None:
+            parser.error("gate-set requires --state on|off")
     elif args.command == "pipeline":
         if args.state is not None:
-            parser.error("--state is only valid with toggle")
+            parser.error("--state is only valid with toggle/gate-set")
     elif args.module is not None or args.state is not None:
-        parser.error("--module/--state are only valid with toggle")
+        parser.error("--module/--state are only valid with toggle/gate-set")
+    if args.command in ("card-stat", "card-get", "card-put") and not args.name:
+        parser.error(f"{args.command} requires --name")
+    if args.command not in (
+            "card-stat", "card-get", "card-put", "card-list",
+            "card-delete", "card-backups", "card-rollback") and args.name is not None:
+        parser.error("--name is only valid with card-* commands")
+    if args.command == "card-put" and (args.input_path is None or not args.input_path.is_file()):
+        parser.error("card-put requires an existing --input file")
+    if args.command != "card-put" and args.input_path is not None:
+        parser.error("--input is only valid with card-put")
+    if args.command == "ui-tap" and (args.x is None or args.y is None):
+        parser.error("ui-tap requires --x and --y")
+    if args.command != "ui-tap" and (args.x is not None or args.y is not None or args.tap_action != "tap"):
+        parser.error("--x/--y/--tap-action are only valid with ui-tap")
+    if args.command == "ui-goto" and not args.page:
+        parser.error("ui-goto requires --page")
+    if args.command != "ui-goto" and args.page is not None:
+        parser.error("--page is only valid with ui-goto")
+    if args.command not in ("gate-get", "gate-set") and args.feature != "master":
+        parser.error("--feature is only valid with gate-get/gate-set")
+    if args.command != "gate-set" and args.persist:
+        parser.error("--persist is only valid with gate-set")
+    if args.command != "diag-read" and args.dump:
+        parser.error("--dump is only valid with diag-read")
+    if args.command != "flag-clear" and args.backup:
+        parser.error("--backup is only valid with flag-clear")
     if args.command == "run-test" and not args.target:
         parser.error("run-test --target cannot be empty")
     if args.command != "run-test" and args.target != "all":
@@ -2441,6 +2577,8 @@ def main(argv=None):
                     result["hex"] = data.hex()
             elif args.command == "modules":
                 result = bridge.modules(args.page_size)
+            elif args.command == "plugin-results":
+                result = bridge.plugin_results(args.page_size)
             elif args.command == "logs":
                 result = bridge.logs(args.after, args.count, args.all_records)
             elif args.command == "menu":
@@ -2467,6 +2605,55 @@ def main(argv=None):
                 }
             elif args.command == "probe-write":
                 result = bridge.probe_write(args.offset, probe_data)
+            elif args.command == "gate-get":
+                fid = GATE_MASTER if args.feature.lower() == "master" else int(args.feature, 0)
+                result = bridge.gate_get(fid)
+            elif args.command == "gate-set":
+                fid = GATE_MASTER if args.feature.lower() == "master" else int(args.feature, 0)
+                result = bridge.gate_set(fid, args.state == "on", persist=args.persist)
+            elif args.command == "diag-read":
+                result = bridge.diag_read(dump=args.dump)
+            elif args.command == "flag-clear":
+                result = bridge.flag_clear(backup=args.backup)
+            elif args.command == "card-stat":
+                result = bridge.card_stat(args.name)
+            elif args.command == "card-get":
+                data, total = bridge.card_read(args.name)
+                result = {
+                    "name": args.name,
+                    "path": f"A:\\FENESTRA\\{args.name}",
+                    "total_bytes": total,
+                    "bytes": len(data),
+                    "crc32": f"0x{(zlib.crc32(data) & 0xFFFFFFFF):08x}",
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+                if args.output is not None:
+                    with args.output.open("xb") as stream:
+                        stream.write(data)
+                    result["output"] = str(args.output.resolve())
+                else:
+                    result["hex"] = data.hex()
+            elif args.command == "card-put":
+                payload = args.input_path.read_bytes()
+                result = bridge.card_write(args.name, payload)
+            elif args.command == "card-list":
+                result = bridge.card_list(args.name or "")
+            elif args.command == "card-delete":
+                result = bridge.card_delete(args.name)
+            elif args.command == "card-backups":
+                result = bridge.card_backups(args.name)
+            elif args.command == "card-rollback":
+                result = bridge.card_rollback(args.name)
+            elif args.command == "card-audit":
+                result = bridge.card_audit()
+            elif args.command == "ui-key":
+                result = bridge.ui_key(args.code)
+            elif args.command == "ui-tap":
+                result = bridge.ui_tap(args.x, args.y, args.tap_action)
+            elif args.command == "ui-goto":
+                result = bridge.ui_goto(args.page)
+            elif args.command == "ui-state":
+                result = bridge.ui_state()
             elif args.command == "smoke":
                 result = bridge.smoke_snapshot()
             else:
