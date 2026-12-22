@@ -13,6 +13,8 @@ public `Z63-Ultra/fenestra-devtools` layout.
   `tail-log`, `dashboard` and FDBG v1 read-only auto-negotiation fallback.
 - `docs/DEBUG-CLI-QUICKSTART.md` + `tools/boot-diag-decode.py`: controlled
   debug CLI quick reference and offline 76-byte boot control-page decoder.
+- `docs/DEVTOOL-USAGE-ZH.md`: one-page Simplified Chinese host DevTool guide
+  (connection, common commands, measured speeds, troubleshooting).
 - `docs/fxgt2-unified-catalog.md`, `docs/GATE-CFG-SAFETY.md` +
   `tools/check_gate_cfg.py`: read-only FXGT2 unified-catalog / `GATE.CFG`
   compatibility checks with fail-closed upgrade guidance.
