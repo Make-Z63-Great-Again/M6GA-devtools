@@ -2,7 +2,7 @@
 
 **先认包。** B 版是 `fenestra-c201-menuonly-fdbg-v2-workerfix`：`P_236BBD.BIN` 148,752 B，SHA-256 `53efdcf81fbfc5753e6f92c9f4a68e5f1a112a66306a1e0483d700e5f61ab35a`；bootdiag 版是 `fenestra-c201-menuonly-fdbg-v2-bootdiag`：`P_236BBD.BIN` 148,752 B，SHA-256 `a47ee8ec10998f511e6ad46b6301e2a9d3021fea48f666c02ed2080e2f338e19`。两版的 `debug_bridge.wlm` 均为 `92248096b986db097ac3fa237407b5ee9bf10094ae8cd733fe14d1f0c8b9b8a1`，`BOOT.BIN` 均为 `ecbb80263149f634dbf0208bfc44d7164d825737828386fabc68f0e4190f3541`；包仍是 `runtime_verified=false`。首轮只跑只读命令；`gate-set`、`diag-read --dump`、`flag-clear`、`card-put`、`ui-goto` 必须另有明确批准。不要写固件、Flash/NVM，不要清异常标记。
 
-相机接 USB/PTP，只保留这一台并关闭占用相机的软件；在相机 Fenestra 菜单启用 **USB Debug**（每次重启默认关闭）。
+相机接 USB/PTP，只保留这一台并关闭占用相机的软件；在相机 Fenestra 菜单开启 **「开发者模式」**（单个合并开关，默认关闭；开启后同时允许 USB 读取与 `A:\FENESTRA\` 受控写入，内部对应 feature id `24` 与 `31`）。
 
 ```powershell
 $py  = 'python'
@@ -21,8 +21,8 @@ z63dbg status
 扩展**没有**做成它的子命令，而是 `DebugBridgeClient` 的方法，由
 `host/fenestra_devtools.py` 的子命令调用：`doctor` 读 gate（master、`24`、`31`），
 `diagnose` 调 `diag_read(dump=True)`，`list`/`backups`/`audit` 只读，
-`put`/`delete`/`rollback`/`deploy` 写卡且需相机已开 `Card write`
-（feature id `31`，默认关）。`gate-set`、`flag-clear`、`ui-goto`、`ui-tap`
+`put`/`delete`/`rollback`/`deploy` 写卡且需相机已开 **「开发者模式」**
+（单个合并开关，默认关；开启后同时放开 feature id `24` 与 `31`）。`gate-set`、`flag-clear`、`ui-goto`、`ui-tap`
 只有 Python 方法，没有 CLI 入口。协议细节见 `docs/z63-debug-bridge.md`。
 
 | 命令（接在 `z63dbg` 后） | 必填 / 范围 | `result` 结构 | 预期与边界 |
@@ -82,7 +82,7 @@ port_state!=0; progress_seq>0
 
 | 现象 | 处理 |
 |---|---|
-| `operation not advertised`、`endpoint does not advertise`、`unsupported(3)` | 不是 B 包/调试 WLM 未加载/USB Debug 未启用；停测，复核三个哈希后冷启 |
+| `operation not advertised`、`endpoint does not advertise`、`unsupported(3)` | 不是 B 包/调试 WLM 未加载/「开发者模式」未开启；停测，复核三个哈希后冷启 |
 | `not_ready(8)` / `denied(5)`（非 `read 0x401ff000`） | 卡未挂载、启动未就绪、桥被关闭或 PTP 被撤销；查 `status`，不要循环重试写操作 |
 | B 版（`53efdcf8`）在 `read 0x401ff000` 返回 `denied(5)` | 预期；B 不支持控制页，改用 bootdiag（`a47ee8ec`），不要绕过 |
 | bootdiag（`a47ee8ec`）在 `read 0x401ff000` 返回 `denied(5)` | 核对地址、长度是否为精确 76 B，并查 `status`；控制页未就绪或仍拒绝时停测 |

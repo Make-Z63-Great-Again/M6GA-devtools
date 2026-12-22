@@ -275,7 +275,7 @@ def _require_write(status):
         raise RuntimeError("FDBG v2 required")
     if not status.get("write_enabled"):
         raise PermissionError(
-            "Card write permission is disabled. Enable Card write in the camera"
+            "Card write permission is disabled. Enable Developer Mode in the camera"
             " Fenestra > System menu and ensure the debug bridge is attached."
             " The host cannot enable this permission remotely.")
 
@@ -369,14 +369,14 @@ def _doctor_checks(bridge, *, require_write=False):
     add("module_attached", bool(status.get("attached")),
         hint="ensure debug_bridge.wlm is activated and the Fenestra master is on")
     add("write_permission", bool(status.get("write_enabled")),
-        hint="Fenestra menu > System > Card write (default off, host cannot enable)")
+        hint="Fenestra menu > System > Developer Mode (default off; enables USB read & write)")
     gate_master = _gate_or_none(bridge, 0xFFFFFFFF)
     gate_debug = _gate_or_none(bridge, BRIDGE_FEATURE_ID)
     gate_write = _gate_or_none(bridge, CARD_WRITE_FEATURE_ID)
     add("gate_master", bool(gate_master and gate_master.get("master_on")))
     add("gate_debug_bridge", bool(gate_debug and gate_debug.get("armed")))
     add("gate_card_write", bool(gate_write and gate_write.get("armed")),
-        hint="explicitly toggle Card write in the Fenestra menu")
+        hint="explicitly toggle Developer Mode in the Fenestra menu")
     add("limits", True, {
         "per_file_bytes": FS_MAX_FILE_BYTES,
         "fenestra_total_bytes": FS_MAX_TOTAL_BYTES,
