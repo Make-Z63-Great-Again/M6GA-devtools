@@ -69,6 +69,7 @@ FS_BACKUPS = 33
 FS_ROLLBACK = 34
 FS_AUDIT = 35
 PLUGIN_RESULTS = 36
+FS_CAPS = 37
 V1_OPERATIONS = frozenset((STATUS, REGISTERS, READ_MEMORY, MODULES, LOGS, MENU, TRIGGER))
 
 GATE_MASTER = 0xFFFFFFFF
@@ -76,6 +77,11 @@ GATE_FLAG_ENABLE = 1
 GATE_FLAG_PERSIST = 2
 FLAG_CLEAR_BACKUP = 1
 FS_CHUNK = 512
+FS_MAX_CHUNK_TARGET = 32768
+FS_CAPS_FLAG_READ_BULK = 1
+FS_CAPS_FLAG_WRITE_BULK = 2
+FS_CAPS_FLAG_UNBOUNDED_READ = 4
+FS_CAPS_FLAG_DIAG_AUDIT_BULK = 8
 FS_MAX_NAME = 48
 FS_MAX_FILE_BYTES = 16 * 1024 * 1024
 FS_MAX_TOTAL_BYTES = 64 * 1024 * 1024
@@ -83,11 +89,6 @@ FS_LIST_PAGE = 8
 MAX_REQ_PAYLOAD = FS_CHUNK
 FS_CHECK_CRC32 = 1
 FS_CHECK_SHA256 = 2
-CARD_ALLOWED_DIRS = ("FONTS", "PORTS", "SND", "PLUGINS")
-CARD_ALLOWED_EXTS = (
-    ".cfg", ".txt", ".log", ".bin", ".wlm", ".hif", ".jsn", ".json",
-    ".nor", ".0", ".1", ".wav",
-)
 CARD_DIR_MAX = 12  # FS_LIST payload limit in FDBG v2
 UI_NORM_MAX = 10000
 UI_ACTIONS = {"tap": 0, "press": 1, "release": 2}
@@ -108,21 +109,17 @@ def validate_card_name(name):
         raise ValueError("card filename must be ASCII") from exc
     if len(raw) >= FS_MAX_NAME:
         raise ValueError(f"card filename must be < {FS_MAX_NAME} bytes")
-    parts = name.split("/")
-    if len(parts) > 2 or any(not part for part in parts):
+    if "\\" in name or ":" in name:
         raise ValueError(f"invalid card path: {name!r}")
-    if len(parts) == 2 and parts[0].upper() not in CARD_ALLOWED_DIRS:
-        raise ValueError(f"directory {parts[0]!r} not in A:\\FENESTRA\\ allowlist")
-    filename = parts[-1]
-    if not _card_segment_valid(filename, backup=False):
-        raise ValueError(f"invalid card filename: {name!r}")
-    dot = filename.rfind(".")
-    if dot <= 0 or dot == len(filename) - 1:
-        raise ValueError(f"card filename missing extension: {name!r}")
-    ext = filename[dot:].lower()
-    if ext not in CARD_ALLOWED_EXTS:
-        raise ValueError(f"extension {ext!r} not in A:\\FENESTRA\\ allowlist")
-    if name.upper() == "AUDIT.LOG":
+    parts = name.split("/")
+    if len(parts) > 8 or any(not part for part in parts):
+        raise ValueError(f"invalid card path: {name!r}")
+    if parts[0].upper() == "BACKUP":
+        raise ValueError("BACKUP/ is managed only by the camera backup path")
+    for part in parts:
+        if not _card_segment_valid(part, backup=False):
+            raise ValueError(f"invalid card path segment: {name!r}")
+    if len(parts) == 1 and name.upper() == "AUDIT.LOG":
         raise ValueError("AUDIT.LOG is moved only by the camera audit path")
     return raw
 
@@ -136,17 +133,15 @@ def validate_card_read_path(name):
         raise ValueError("card path must be ASCII") from exc
     if len(raw) >= FS_MAX_NAME:
         raise ValueError(f"card path must be < {FS_MAX_NAME} bytes")
-    parts = name.split("/")
-    if len(parts) > 2 or any(not p for p in parts):
+    if "\\" in name or ":" in name:
         raise ValueError(f"invalid card path: {name!r}")
-    if len(parts) == 2:
-        directory = parts[0].upper()
-        if directory not in (*CARD_ALLOWED_DIRS, "BACKUP"):
-            raise ValueError(f"directory {parts[0]!r} not in A:\\FENESTRA\\ read allowlist")
-        if not _card_readable_name_valid(parts[1], backup=directory == "BACKUP"):
+    parts = name.split("/")
+    if len(parts) > 8 or any(not p for p in parts):
+        raise ValueError(f"invalid card path: {name!r}")
+    is_backup = parts[0].upper() == "BACKUP"
+    for part in parts:
+        if not _card_segment_valid(part, backup=is_backup):
             raise ValueError(f"invalid card read path: {name!r}")
-    elif not _card_readable_name_valid(name, backup=False):
-        raise ValueError(f"invalid card read path: {name!r}")
     return raw
 
 
@@ -257,22 +252,82 @@ class DebugBridgeError(RuntimeError):
 
 
 class DebugBridgeClient:
-    def __init__(self, client, *, protocol=None):
+    def __init__(self, client, *, protocol=None, max_chunk=FS_MAX_CHUNK_TARGET):
         if not isinstance(client, Client):
             raise TypeError("Fenestra Client required")
         if protocol not in (None, PROTOCOL_VERSION_V1, PROTOCOL_VERSION):
             raise ValueError("debug bridge protocol must be 1, 2 or None")
+        if max_chunk < FS_CHUNK:
+            raise ValueError(f"max_chunk must be >= {FS_CHUNK}")
         self.client = client
         # The on-card worker replays by request id across host processes, so a
         # fixed start would collide with the previous command's cached frame.
         self.next_request = secrets.randbelow(0xFFFFFFFF)
         self.protocol_version = PROTOCOL_VERSION if protocol is None else protocol
+        self.max_chunk_target = int(max_chunk)
+        self.fs_chunk = FS_CHUNK
+        self.fs_caps = None
+        self.unbounded_read = False
+        self._fs_caps_checked = False
 
     def hello(self):
         report = self.client.hello()
         if not self.client.capabilities & (1 << (BRIDGE_OPERATION - 1)):
             raise RuntimeError("endpoint does not advertise the C2.01 debug bridge")
+        self.fs_chunk = FS_CHUNK
+        self.fs_caps = None
+        self.unbounded_read = False
+        self._fs_caps_checked = False
         return report
+
+    def negotiate_fs_chunk(self, target=None):
+        """Opt in to larger FS chunks via FS_CAPS; legacy endpoints stay at 512."""
+        want = self.max_chunk_target if target is None else int(target)
+        if want <= FS_CHUNK or self.protocol_version == PROTOCOL_VERSION_V1:
+            self.fs_chunk = FS_CHUNK
+            self._fs_caps_checked = True
+            return self.fs_chunk
+        try:
+            data, _ = self._request(FS_CAPS, arg0=want)
+        except (DebugBridgeError, ValueError):
+            self.fs_chunk = FS_CHUNK
+            self.fs_caps = None
+            self._fs_caps_checked = True
+            return self.fs_chunk
+        if len(data) != 16:
+            self.fs_chunk = FS_CHUNK
+            self._fs_caps_checked = True
+            return self.fs_chunk
+        max_chunk, ptp_limit, flags, reserved = struct.unpack("<4I", data)
+        if reserved or max_chunk < FS_CHUNK:
+            self.fs_chunk = FS_CHUNK
+            self._fs_caps_checked = True
+            return self.fs_chunk
+        granted = min(want, max_chunk)
+        if 1024 <= ptp_limit <= 262144 and ptp_limit % 64 == 0:
+            if ptp_limit > self.client.payload_limit:
+                self.client.payload_limit = ptp_limit
+        self.fs_chunk = granted
+        self.unbounded_read = bool(flags & FS_CAPS_FLAG_UNBOUNDED_READ)
+        self.fs_caps = {
+            "max_chunk": max_chunk,
+            "granted_chunk": granted,
+            "ptp_payload_limit": ptp_limit,
+            "flags": flags,
+            "unbounded_read": self.unbounded_read,
+        }
+        self._fs_caps_checked = True
+        return self.fs_chunk
+
+    def _ensure_fs_chunk(self, expected_bytes=None):
+        if self._fs_caps_checked:
+            return self.fs_chunk
+        if expected_bytes is not None and expected_bytes <= FS_CHUNK:
+            return FS_CHUNK
+        if self.max_chunk_target <= FS_CHUNK:
+            self._fs_caps_checked = True
+            return FS_CHUNK
+        return self.negotiate_fs_chunk()
 
     def _exchange(self, version, operation, request_id, arg0, address, arg1, data):
         raw = struct.pack(
@@ -296,8 +351,11 @@ class DebugBridgeClient:
         if not isinstance(data, (bytes, bytearray)):
             raise TypeError("debug bridge payload must be bytes")
         data = bytes(data)
-        if len(data) > MAX_REQ_PAYLOAD:
-            raise ValueError(f"debug bridge payload exceeds {MAX_REQ_PAYLOAD} bytes")
+        fs_chunk = getattr(self, "fs_chunk", FS_CHUNK)
+        max_req = max(MAX_REQ_PAYLOAD, fs_chunk)
+        max_reply = max(MAX_DATA, fs_chunk + 64)
+        if len(data) > max_req:
+            raise ValueError(f"debug bridge payload exceeds {max_req} bytes")
         if operation == PROBE_WRITE:
             if not data or arg1 != len(data) or len(data) > MAX_PAYLOAD:
                 raise ValueError("probe write requires a 1..64 byte payload matching arg1")
@@ -308,8 +366,8 @@ class DebugBridgeClient:
             if len(data) != 104 or arg1 != 104:
                 raise ValueError("fs write begin requires 104-byte descriptor")
         elif operation == FS_WRITE_CHUNK:
-            if not data or arg1 != len(data) or len(data) > FS_CHUNK:
-                raise ValueError("fs write chunk requires 1..512 byte payload matching arg1")
+            if not data or arg1 != len(data) or len(data) > max_req:
+                raise ValueError(f"fs write chunk requires 1..{max_req} byte payload matching arg1")
         elif operation == FS_LIST:
             if arg1 != len(data) or len(data) > 12:
                 raise ValueError("fs list directory payload length mismatch")
@@ -320,8 +378,11 @@ class DebugBridgeClient:
             if not data or arg1 != len(data) or len(data) >= FS_MAX_NAME:
                 raise ValueError("fs path payload length mismatch")
         elif operation == FS_AUDIT:
-            if data or arg1 > FS_CHUNK:
+            if data or arg1 > max_req:
                 raise ValueError("fs audit read requires a bounded empty-payload chunk")
+        elif operation == FS_CAPS:
+            if data or arg1:
+                raise ValueError("fs caps takes no payload")
         elif data:
             raise ValueError("unexpected payload for debug bridge operation")
         if self.protocol_version == PROTOCOL_VERSION_V1 and operation not in V1_OPERATIONS:
@@ -343,7 +404,7 @@ class DebugBridgeClient:
                 self._exchange(req_version, operation, request_id, arg0, address, arg1, data)
         if (magic, echoed_ver, echoed, echoed_id) != (b"FDBR", req_version, operation, request_id):
             raise ValueError("debug bridge reply identity differs")
-        if reserved or not flags & 1 or length > MAX_DATA or len(reply) != HEADER + length:
+        if reserved or not flags & 1 or length > max_reply or len(reply) != HEADER + length:
             raise ValueError("debug bridge reply bounds/flag differs")
         if status:
             raise DebugBridgeError(status, operation)
@@ -430,8 +491,8 @@ class DebugBridgeClient:
     def read_memory(self, address, length):
         if type(address) is not int or type(length) is not int:
             raise ValueError("integer address and length required")
-        if not 0 <= address < 1 << 64 or length < 1 or length > MAX_CLI_READ or address + length > 1 << 64:
-            raise ValueError(f"read requires a bounded range of 1..{MAX_CLI_READ} bytes")
+        if not 0 <= address < 1 << 64 or length < 1 or address + length > 1 << 64:
+            raise ValueError("read requires a valid address and positive length within uint64")
         output = bytearray()
         for offset in range(0, length, 512):
             count = min(512, length - offset)
@@ -879,14 +940,17 @@ class DebugBridgeClient:
             raise ValueError("debug diag dump reserved non-zero")
         return {"total_bytes": total, "crc32": f"0x{crc:08x}", "dumped": bool(dumped)}
 
-    def diag_read(self, dump=False, max_bytes=65536):
+    def diag_read(self, dump=False, max_bytes=None):
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("diag read max_bytes must be non-negative")
         dump_info = self.diag_dump() if dump else None
+        chunk_size = self._ensure_fs_chunk(max_bytes)
         out = bytearray()
         offset = 0
         total = None
         crc = 0
-        while offset < max_bytes:
-            want = min(FS_CHUNK, max_bytes - offset)
+        while max_bytes is None or offset < max_bytes:
+            want = chunk_size if max_bytes is None else min(chunk_size, max_bytes - offset)
             data, _ = self._request(DIAG_READ, arg0=offset, arg1=want)
             if len(data) < 16:
                 raise ValueError("short diag read reply")
@@ -938,17 +1002,19 @@ class DebugBridgeClient:
             "sha256": sha,
         }
 
-    def card_read_range(self, name, offset=0, max_bytes=FS_MAX_FILE_BYTES):
+    def card_read_stream(self, name, writer, offset=0, max_bytes=None):
+        """Stream a card file into writer(chunk) without buffering the whole file."""
         raw_name = validate_card_read_path(name)
-        if type(offset) is not int or offset < 0 or offset > FS_MAX_FILE_BYTES:
-            raise ValueError("card read offset out of bounds")
-        if max_bytes < 0 or max_bytes > FS_MAX_FILE_BYTES:
-            raise ValueError("card read max_bytes out of bounds")
-        out = bytearray()
-        end = offset + max_bytes
+        if type(offset) is not int or offset < 0:
+            raise ValueError("card read offset must be non-negative")
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("card read max_bytes must be non-negative")
+        chunk_size = self._ensure_fs_chunk(max_bytes)
+        end = None if max_bytes is None else offset + max_bytes
         total = None
-        while offset < end:
-            want = min(FS_CHUNK, end - offset)
+        written = 0
+        while end is None or offset < end:
+            want = chunk_size if end is None else min(chunk_size, end - offset)
             data, _ = self._request(
                 FS_READ_CHUNK, arg0=want, address=offset, arg1=len(raw_name), data=raw_name)
             if len(data) < 16:
@@ -960,13 +1026,20 @@ class DebugBridgeClient:
             if (zlib.crc32(chunk) & 0xFFFFFFFF) != r_crc:
                 raise ValueError("fs read chunk crc32 mismatch")
             total = r_total
-            out.extend(chunk)
-            offset += r_len
+            if chunk:
+                writer(chunk)
+                written += r_len
+                offset += r_len
             if r_len == 0 or offset >= r_total:
                 break
-        return bytes(out), total if total is not None else len(out)
+        return written, total if total is not None else written
 
-    def card_read(self, name, max_bytes=FS_MAX_FILE_BYTES):
+    def card_read_range(self, name, offset=0, max_bytes=None):
+        out = bytearray()
+        _written, total = self.card_read_stream(name, out.extend, offset, max_bytes)
+        return bytes(out), total
+
+    def card_read(self, name, max_bytes=None):
         return self.card_read_range(name, 0, max_bytes)
 
     def card_list(self, dir_name=""):
@@ -1065,14 +1138,15 @@ class DebugBridgeClient:
             "sha256": data[24:56].hex(),
         }
 
-    def card_audit(self, max_bytes=65536):
-        if max_bytes < 0 or max_bytes > FS_MAX_FILE_BYTES:
+    def card_audit(self, max_bytes=None):
+        if max_bytes is not None and max_bytes < 0:
             raise ValueError("audit read bounds differ")
+        chunk_size = self._ensure_fs_chunk(max_bytes)
         out = bytearray()
         offset = 0
         total = None
-        while offset < max_bytes:
-            want = min(FS_CHUNK, max_bytes - offset)
+        while max_bytes is None or offset < max_bytes:
+            want = chunk_size if max_bytes is None else min(chunk_size, max_bytes - offset)
             data, _ = self._request(FS_AUDIT, address=offset, arg1=want)
             if len(data) < 16:
                 raise ValueError("short fs audit reply")
@@ -1104,8 +1178,7 @@ class DebugBridgeClient:
     def card_write(self, name, payload, *, check_mode=FS_CHECK_CRC32 | FS_CHECK_SHA256):
         raw_name = validate_card_name(name)
         payload = bytes(payload)
-        if len(payload) > FS_MAX_FILE_BYTES:
-            raise ValueError("card write payload exceeds 16 MiB limit")
+        self._ensure_fs_chunk(len(payload))
         expected_crc = zlib.crc32(payload) & 0xFFFFFFFF
         expected_sha = hashlib.sha256(payload).digest()
         desc = struct.pack(
@@ -1117,7 +1190,7 @@ class DebugBridgeClient:
         if len(data) != 16:
             raise ValueError("debug fs begin reply length differs")
         sid, max_chunk, active, _ = struct.unpack("<4I", data)
-        if not active or max_chunk == 0 or max_chunk > FS_CHUNK:
+        if not active or max_chunk == 0 or max_chunk > max(FS_CHUNK, getattr(self, "fs_chunk", FS_CHUNK)):
             raise ValueError("invalid fs write session")
         try:
             offset = 0
@@ -2315,8 +2388,8 @@ def main(argv=None):
     if args.command == "read":
         if args.address is None or not 0 <= args.address < 1 << 64:
             parser.error("read requires a uint64 --address")
-        if not 1 <= args.length <= MAX_CLI_READ or args.address + args.length > 1 << 64:
-            parser.error(f"read requires --length 1..{MAX_CLI_READ} within uint64")
+        if args.length < 1 or args.address + args.length > 1 << 64:
+            parser.error("read requires positive --length within uint64")
         if args.output is not None and (args.output.exists() or args.output.is_symlink()):
             parser.error("--output must not already exist")
     elif args.command == "card-get":
