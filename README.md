@@ -13,6 +13,8 @@ public `Z63-Ultra/fenestra-devtools` layout.
   `tail-log`, `dashboard` and FDBG v1 read-only auto-negotiation fallback.
 - `docs/DEBUG-CLI-QUICKSTART.md` + `tools/boot-diag-decode.py`: controlled
   debug CLI quick reference and offline 76-byte boot control-page decoder.
+- `docs/DEVTOOL-USAGE-ZH.md`: one-page Simplified Chinese host DevTool guide
+  (connection, common commands, measured speeds, troubleshooting).
 - `docs/fxgt2-unified-catalog.md`, `docs/GATE-CFG-SAFETY.md` +
   `tools/check_gate_cfg.py`: read-only FXGT2 unified-catalog / `GATE.CFG`
   compatibility checks with fail-closed upgrade guidance.
@@ -85,10 +87,13 @@ camera and reports `selected_backend` (`wpd`, `winusb` or null),
 
 ## Safety boundary
 
-- No Flash, NOR or NAND write/erase is implemented. The wire protocol denies
-  `WRITE_MEMORY`, `FLASH_WRITE/ERASE`, `NOR_WRITE/ERASE` and
-  `NAND_WRITE/ERASE`; CLI commands with those names return exit code 2 before
-  opening USB/PTP.
+- No Flash, NOR or NAND write/erase is implemented. FDBG v2 defines no such
+  opcode: `WRITE_MEMORY(9)` is the only reserved write opcode and is always
+  denied, while opcodes `17..35` are the read-only/controlled FDBG v2
+  extensions (`GATE_*`, `DIAG_*`, `FLAG_CLEAR`, `FS_*`, `UI_*`). The 7 CLI
+  command names in `FORBIDDEN_COMMANDS` (`write-memory`, `flash-write/erase`,
+  `nor-write/erase`, `nand-write/erase`) return exit code 2 before opening
+  USB/PTP; every other subcommand is classified as read-only or controlled.
 - The debug bridge exposes no arbitrary memory write, internal NVM write,
   firmware loading, shell or generic native-call command; plugin and Port
   capability policy is defined separately above.
@@ -99,6 +104,10 @@ camera and reports `selected_backend` (`wpd`, `winusb` or null),
   `menu`, `diagnose`, `watch`, `tail-log`, `dashboard`) are read-only. RAM reads
   are bounded to the C2.01 DDR window and probe each touched 4 KiB page.
 - Controlled mutations are limited to whitelisted remote keys, module runtime
-  pause/resume/health smoke, a 256-byte debug scratch buffer and the card file
-  `A:\FENESTRA\GATE.CFG`. They are gated by attachment, preimage checks,
+  pause/resume/health smoke, a 256-byte debug scratch buffer, the card file
+  `A:\FENESTRA\GATE.CFG` and, via `host/fenestra_devtools.py`, allow-listed
+  files under `A:\FENESTRA\`. They are gated by attachment, preimage checks,
   whitelist and idempotent request IDs.
+- Card writes need the camera-side `Card write` gate (feature id `31`, default
+  off). Host `gate_set` rejects feature ids `>= 24`, so neither card write nor
+  the USB debug bridge (feature id `24`) can be enabled remotely.

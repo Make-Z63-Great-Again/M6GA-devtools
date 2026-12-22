@@ -108,7 +108,7 @@ class Client:
             except PtpError as exc:
                 if exc.code!=0x2019:raise
                 if time.monotonic()>=end:raise TimeoutError(f'job {id} result not ready; retained for query') from exc
-                time.sleep(delay);delay=min(0.025,delay*1.5);continue
+                time.sleep(delay);delay=min(0.008,delay*1.25);continue
             try:data=parse_response(raw,self.session,id,operation,max_payload=self.payload_limit)
             except BackendError:
                 self.pending=None

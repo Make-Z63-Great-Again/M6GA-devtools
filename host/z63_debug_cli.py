@@ -11,9 +11,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import struct
 import sys
 import time
+import zlib
 
 from ptp_client import Client
 
@@ -47,13 +49,144 @@ CONFIG_GET = 13
 CONFIG_SET = 14
 PROBE_WRITE = 15
 PROBE_READ = 16
-FLASH_WRITE = 17
-FLASH_ERASE = 18
-NOR_WRITE = 19
-NOR_ERASE = 20
-NAND_WRITE = 21
-NAND_ERASE = 22
+GATE_GET = 17
+GATE_SET = 18
+DIAG_DUMP = 19
+DIAG_READ = 20
+FLAG_CLEAR = 21
+FS_STAT = 22
+FS_READ_CHUNK = 23
+FS_WRITE_BEGIN = 24
+FS_WRITE_CHUNK = 25
+FS_WRITE_COMMIT = 26
+FS_WRITE_ABORT = 27
+UI_TAP = 28
+UI_GOTO = 29
+UI_STATE = 30
+FS_LIST = 31
+FS_DELETE = 32
+FS_BACKUPS = 33
+FS_ROLLBACK = 34
+FS_AUDIT = 35
+PLUGIN_RESULTS = 36
+FS_CAPS = 37
 V1_OPERATIONS = frozenset((STATUS, REGISTERS, READ_MEMORY, MODULES, LOGS, MENU, TRIGGER))
+
+GATE_MASTER = 0xFFFFFFFF
+GATE_FLAG_ENABLE = 1
+GATE_FLAG_PERSIST = 2
+FLAG_CLEAR_BACKUP = 1
+FS_CHUNK = 512
+FS_MAX_CHUNK_TARGET = 32768
+FS_CAPS_FLAG_READ_BULK = 1
+FS_CAPS_FLAG_WRITE_BULK = 2
+FS_CAPS_FLAG_UNBOUNDED_READ = 4
+FS_CAPS_FLAG_DIAG_AUDIT_BULK = 8
+FS_MAX_NAME = 48
+FS_MAX_FILE_BYTES = 16 * 1024 * 1024
+FS_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+FS_LIST_PAGE = 8
+MAX_REQ_PAYLOAD = FS_CHUNK
+FS_CHECK_CRC32 = 1
+FS_CHECK_SHA256 = 2
+CARD_DIR_MAX = 12  # FS_LIST payload limit in FDBG v2
+UI_NORM_MAX = 10000
+UI_ACTIONS = {"tap": 0, "press": 1, "release": 2}
+UI_PAGE_ALIASES = {
+    "setup": 690,
+    "fenestra": 0x7000,
+    "h265": 0x7004,
+    "nraw": 0x7005,
+    "desqueeze": 0x7006,
+}
+
+def validate_card_name(name):
+    if not isinstance(name, str) or not name:
+        raise ValueError("card filename must be a non-empty string")
+    try:
+        raw = name.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("card filename must be ASCII") from exc
+    if len(raw) >= FS_MAX_NAME:
+        raise ValueError(f"card filename must be < {FS_MAX_NAME} bytes")
+    if "\\" in name or ":" in name:
+        raise ValueError(f"invalid card path: {name!r}")
+    parts = name.split("/")
+    if len(parts) > 8 or any(not part for part in parts):
+        raise ValueError(f"invalid card path: {name!r}")
+    if parts[0].upper() == "BACKUP":
+        raise ValueError("BACKUP/ is managed only by the camera backup path")
+    for part in parts:
+        if not _card_segment_valid(part, backup=False):
+            raise ValueError(f"invalid card path segment: {name!r}")
+    if len(parts) == 1 and name.upper() == "AUDIT.LOG":
+        raise ValueError("AUDIT.LOG is moved only by the camera audit path")
+    return raw
+
+
+def validate_card_read_path(name):
+    if not isinstance(name, str) or not name:
+        raise ValueError("card path must be a non-empty string")
+    try:
+        raw = name.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("card path must be ASCII") from exc
+    if len(raw) >= FS_MAX_NAME:
+        raise ValueError(f"card path must be < {FS_MAX_NAME} bytes")
+    if "\\" in name or ":" in name:
+        raise ValueError(f"invalid card path: {name!r}")
+    parts = name.split("/")
+    if len(parts) > 8 or any(not p for p in parts):
+        raise ValueError(f"invalid card path: {name!r}")
+    is_backup = parts[0].upper() == "BACKUP"
+    for part in parts:
+        if not _card_segment_valid(part, backup=is_backup):
+            raise ValueError(f"invalid card read path: {name!r}")
+    return raw
+
+
+def _card_segment_valid(segment, *, backup=False):
+    if not 1 <= len(segment) <= 31 or segment[0] == "." or segment[-1] == ".":
+        return False
+    allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-+"
+    if backup:
+        allowed += "~"
+    if any(ch not in allowed for ch in segment):
+        return False
+    base = segment.split(".", 1)[0].upper()
+    return not (base in ("CON", "PRN", "AUX", "NUL") or
+                (len(base) == 4 and base[:3] in ("COM", "LPT") and
+                 base[3] in "123456789"))
+
+
+def _card_readable_name_valid(name, *, backup=False):
+    if not _card_segment_valid(name, backup=backup):
+        return False
+    if backup:
+        return True
+    dot = name.rfind(".")
+    if dot <= 0 or dot == len(name) - 1:
+        return False
+    ext = name[dot + 1:]
+    return (1 <= len(ext) <= 15 and
+            all(ch.isascii() and ch.isalnum() for ch in ext))
+
+
+def _card_dir_valid(dir_name):
+    if not isinstance(dir_name, str):
+        return False
+    if not dir_name:
+        return True
+    if len(dir_name) > CARD_DIR_MAX or "/" in dir_name or "\\" in dir_name:
+        return False
+    return _card_segment_valid(dir_name)
+
+
+def parse_ui_page(text):
+    key = str(text).strip().lower()
+    if key in UI_PAGE_ALIASES:
+        return UI_PAGE_ALIASES[key]
+    return int(key, 0)
 
 STATUS_NAMES = {
     0: "ok",
@@ -65,6 +198,11 @@ STATUS_NAMES = {
     6: "bounds",
     7: "stale",
     8: "not_ready",
+    9: "no_space",
+    10: "low_power",
+    11: "rollback_failed",
+    12: "not_found",
+    13: "timeout",
 }
 REGISTER_NAMES = (
     "CurrentEL", "DAIF", "TTBR0_EL1", "TTBR1_EL1", "TCR_EL1",
@@ -72,6 +210,10 @@ REGISTER_NAMES = (
 )
 TRIGGER_ACTIONS = {"selftest": 1, "ui-refresh": 2, "ui_refresh": 2}
 PHASE_NAMES = ("loading", "active", "finished", "stopped", "fault")
+PLUGIN_STAGE_NAMES = ("undecided", "create_failed", "isolated", "entered")
+PLUGIN_FAIL_NAMES = ("none", "scope_memory", "worker_memory", "task_create", "task_resume", "budget", "other")
+FX_RESULT_NAMES = ("ok", "argument", "state", "capability", "budget", "busy", "stale", "timeout", "io",
+                   "bounds", "integrity", "close", "empty", "interrupted")
 KEY_CODES = {
     "up": 1, "down": 2, "left": 3, "right": 4,
     "ok": 5, "menu": 6, "back": 7,
@@ -110,20 +252,82 @@ class DebugBridgeError(RuntimeError):
 
 
 class DebugBridgeClient:
-    def __init__(self, client, *, protocol=None):
+    def __init__(self, client, *, protocol=None, max_chunk=FS_MAX_CHUNK_TARGET):
         if not isinstance(client, Client):
             raise TypeError("Fenestra Client required")
         if protocol not in (None, PROTOCOL_VERSION_V1, PROTOCOL_VERSION):
             raise ValueError("debug bridge protocol must be 1, 2 or None")
+        if max_chunk < FS_CHUNK:
+            raise ValueError(f"max_chunk must be >= {FS_CHUNK}")
         self.client = client
-        self.next_request = 0
+        # The on-card worker replays by request id across host processes, so a
+        # fixed start would collide with the previous command's cached frame.
+        self.next_request = secrets.randbelow(0xFFFFFFFF)
         self.protocol_version = PROTOCOL_VERSION if protocol is None else protocol
+        self.max_chunk_target = int(max_chunk)
+        self.fs_chunk = FS_CHUNK
+        self.fs_caps = None
+        self.unbounded_read = False
+        self._fs_caps_checked = False
 
     def hello(self):
         report = self.client.hello()
         if not self.client.capabilities & (1 << (BRIDGE_OPERATION - 1)):
             raise RuntimeError("endpoint does not advertise the C2.01 debug bridge")
+        self.fs_chunk = FS_CHUNK
+        self.fs_caps = None
+        self.unbounded_read = False
+        self._fs_caps_checked = False
         return report
+
+    def negotiate_fs_chunk(self, target=None):
+        """Opt in to larger FS chunks via FS_CAPS; legacy endpoints stay at 512."""
+        want = self.max_chunk_target if target is None else int(target)
+        if want <= FS_CHUNK or self.protocol_version == PROTOCOL_VERSION_V1:
+            self.fs_chunk = FS_CHUNK
+            self._fs_caps_checked = True
+            return self.fs_chunk
+        try:
+            data, _ = self._request(FS_CAPS, arg0=want)
+        except (DebugBridgeError, ValueError):
+            self.fs_chunk = FS_CHUNK
+            self.fs_caps = None
+            self._fs_caps_checked = True
+            return self.fs_chunk
+        if len(data) != 16:
+            self.fs_chunk = FS_CHUNK
+            self._fs_caps_checked = True
+            return self.fs_chunk
+        max_chunk, ptp_limit, flags, reserved = struct.unpack("<4I", data)
+        if reserved or max_chunk < FS_CHUNK:
+            self.fs_chunk = FS_CHUNK
+            self._fs_caps_checked = True
+            return self.fs_chunk
+        granted = min(want, max_chunk)
+        if 1024 <= ptp_limit <= 262144 and ptp_limit % 64 == 0:
+            if ptp_limit > self.client.payload_limit:
+                self.client.payload_limit = ptp_limit
+        self.fs_chunk = granted
+        self.unbounded_read = bool(flags & FS_CAPS_FLAG_UNBOUNDED_READ)
+        self.fs_caps = {
+            "max_chunk": max_chunk,
+            "granted_chunk": granted,
+            "ptp_payload_limit": ptp_limit,
+            "flags": flags,
+            "unbounded_read": self.unbounded_read,
+        }
+        self._fs_caps_checked = True
+        return self.fs_chunk
+
+    def _ensure_fs_chunk(self, expected_bytes=None):
+        if self._fs_caps_checked:
+            return self.fs_chunk
+        if expected_bytes is not None and expected_bytes <= FS_CHUNK:
+            return FS_CHUNK
+        if self.max_chunk_target <= FS_CHUNK:
+            self._fs_caps_checked = True
+            return FS_CHUNK
+        return self.negotiate_fs_chunk()
 
     def _exchange(self, version, operation, request_id, arg0, address, arg1, data):
         raw = struct.pack(
@@ -135,6 +339,10 @@ class DebugBridgeClient:
             raise ValueError("short debug bridge reply")
         magic, echoed_ver, echoed, echoed_id, status, length, flags, sequence, reserved = \
             struct.unpack_from("<4sHHIIIIII", reply)
+        # Shipped debug_bridge.wlm echoes the enclosing FXP2 job id instead of the
+        # FDBG one. parse_response() already matched that id to this job.
+        if echoed_id != request_id and echoed_id == getattr(self.client, "last_id", None):
+            echoed_id = request_id
         return reply, magic, echoed_ver, echoed, echoed_id, status, length, flags, sequence, reserved
 
     def _request(self, operation, *, arg0=0, address=0, arg1=0, data=b""):
@@ -143,13 +351,40 @@ class DebugBridgeClient:
         if not isinstance(data, (bytes, bytearray)):
             raise TypeError("debug bridge payload must be bytes")
         data = bytes(data)
-        if len(data) > MAX_PAYLOAD:
-            raise ValueError(f"debug bridge payload exceeds {MAX_PAYLOAD} bytes")
+        fs_chunk = getattr(self, "fs_chunk", FS_CHUNK)
+        max_req = max(MAX_REQ_PAYLOAD, fs_chunk)
+        max_reply = max(MAX_DATA, fs_chunk + 64)
+        if len(data) > max_req:
+            raise ValueError(f"debug bridge payload exceeds {max_req} bytes")
         if operation == PROBE_WRITE:
-            if not data or arg1 != len(data):
-                raise ValueError("probe write requires a non-empty payload matching arg1")
+            if not data or arg1 != len(data) or len(data) > MAX_PAYLOAD:
+                raise ValueError("probe write requires a 1..64 byte payload matching arg1")
+        elif operation in (FS_STAT, FS_READ_CHUNK):
+            if not data or arg1 != len(data) or len(data) >= FS_MAX_NAME:
+                raise ValueError("fs name payload length mismatch")
+        elif operation == FS_WRITE_BEGIN:
+            if len(data) != 104 or arg1 != 104:
+                raise ValueError("fs write begin requires 104-byte descriptor")
+        elif operation == FS_WRITE_CHUNK:
+            if not data or arg1 != len(data) or len(data) > max_req:
+                raise ValueError(f"fs write chunk requires 1..{max_req} byte payload matching arg1")
+        elif operation == FS_LIST:
+            if arg1 != len(data) or len(data) > 12:
+                raise ValueError("fs list directory payload length mismatch")
+        elif operation == FS_BACKUPS:
+            if arg1 != len(data) or len(data) >= FS_MAX_NAME:
+                raise ValueError("fs backups filter payload length mismatch")
+        elif operation in (FS_DELETE, FS_ROLLBACK):
+            if not data or arg1 != len(data) or len(data) >= FS_MAX_NAME:
+                raise ValueError("fs path payload length mismatch")
+        elif operation == FS_AUDIT:
+            if data or arg1 > max_req:
+                raise ValueError("fs audit read requires a bounded empty-payload chunk")
+        elif operation == FS_CAPS:
+            if data or arg1:
+                raise ValueError("fs caps takes no payload")
         elif data:
-            raise ValueError("only probe write carries a payload")
+            raise ValueError("unexpected payload for debug bridge operation")
         if self.protocol_version == PROTOCOL_VERSION_V1 and operation not in V1_OPERATIONS:
             raise DebugBridgeError(3, operation)
         self.next_request = (self.next_request % 0xFFFFFFFF) + 1
@@ -169,7 +404,7 @@ class DebugBridgeClient:
                 self._exchange(req_version, operation, request_id, arg0, address, arg1, data)
         if (magic, echoed_ver, echoed, echoed_id) != (b"FDBR", req_version, operation, request_id):
             raise ValueError("debug bridge reply identity differs")
-        if reserved or not flags & 1 or length > MAX_DATA or len(reply) != HEADER + length:
+        if reserved or not flags & 1 or length > max_reply or len(reply) != HEADER + length:
             raise ValueError("debug bridge reply bounds/flag differs")
         if status:
             raise DebugBridgeError(status, operation)
@@ -230,6 +465,8 @@ class DebugBridgeClient:
             "capabilities": [
                 "registers", "read-memory", "modules", "logs", "menu", "trigger",
                 "remote-key", "remote-toggle", "remote-test", "debug-config", "debug-probe",
+                "card-list", "card-stat", "card-read", "card-write", "card-delete",
+                "card-backups", "card-rollback", "card-audit",
             ],
             "enabled": bool(values[3]),
             "attached": bool(values[4]),
@@ -254,8 +491,8 @@ class DebugBridgeClient:
     def read_memory(self, address, length):
         if type(address) is not int or type(length) is not int:
             raise ValueError("integer address and length required")
-        if not 0 <= address < 1 << 64 or length < 1 or length > MAX_CLI_READ or address + length > 1 << 64:
-            raise ValueError(f"read requires a bounded range of 1..{MAX_CLI_READ} bytes")
+        if not 0 <= address < 1 << 64 or length < 1 or address + length > 1 << 64:
+            raise ValueError("read requires a valid address and positive length within uint64")
         output = bytearray()
         for offset in range(0, length, 512):
             count = min(512, length - offset)
@@ -300,6 +537,48 @@ class DebugBridgeClient:
             if not count or cursor >= total:
                 break
         return {"total": total or 0, "modules": entries}
+
+    def plugin_results(self, page_size=8):
+        """Startup outcome per plugin (stage/result/elapsed_ms/fail), paged like modules."""
+        if not 1 <= page_size <= 8:
+            raise ValueError("plugin result page size must be 1..8")
+        cursor = 0
+        entries = []
+        total = None
+        while True:
+            data, _ = self._request(PLUGIN_RESULTS, arg0=cursor, arg1=page_size)
+            if len(data) < 8:
+                raise ValueError("short plugin result page")
+            page_total, count = struct.unpack_from("<II", data, 0)
+            if total is None:
+                total = page_total
+            if total != page_total or count > page_size or len(data) != 8 + count * 48:
+                raise ValueError("plugin result page geometry differs")
+            for index in range(count):
+                record = data[8 + index * 48:8 + (index + 1) * 48]
+                name = record[:16].split(b"\0", 1)[0].decode("ascii", "replace")
+                stage, result, phase, elapsed_ms, fail_kind, requested, native, created = \
+                    struct.unpack_from("<8I", record, 16)
+                entries.append({
+                    "index": cursor + index,
+                    "file": name,
+                    "stage": stage,
+                    "stage_name": PLUGIN_STAGE_NAMES[stage] if stage < len(PLUGIN_STAGE_NAMES) else "unknown",
+                    "result": result,
+                    "result_name": FX_RESULT_NAMES[result] if result < len(FX_RESULT_NAMES) else "unknown",
+                    "phase": phase,
+                    "phase_name": PHASE_NAMES[phase] if phase < len(PHASE_NAMES) else "unknown",
+                    "elapsed_ms": elapsed_ms,
+                    "fail_kind": fail_kind,
+                    "fail_kind_name": PLUGIN_FAIL_NAMES[fail_kind] if fail_kind < len(PLUGIN_FAIL_NAMES) else "unknown",
+                    "requested": requested,
+                    "native": native,
+                    "created": created,
+                })
+            cursor += count
+            if not count or cursor >= total:
+                break
+        return {"total": total or 0, "plugins": entries}
 
     def logs(self, after=0, count=8, all_records=False):
         if type(after) is not int or not 0 <= after < 1 << 64:
@@ -615,6 +894,394 @@ class DebugBridgeClient:
             output.extend(data)
         return bytes(output)
 
+    def gate_get(self, feature_id=GATE_MASTER):
+        if type(feature_id) is not int or (feature_id != GATE_MASTER and
+                                           not 1 <= feature_id <= 31):
+            raise ValueError("gate feature_id must be 1..31 or master (0xffffffff)")
+        data, _ = self._request(GATE_GET, arg0=feature_id)
+        if len(data) != 24:
+            raise ValueError("debug gate reply length differs")
+        fid, master_on, armed, visible, persisted, reserved = struct.unpack("<6I", data)
+        if reserved:
+            raise ValueError("debug gate reply reserved non-zero")
+        return {
+            "feature_id": fid,
+            "master_on": bool(master_on),
+            "armed": armed if fid == GATE_MASTER else bool(armed),
+            "visible": visible if fid == GATE_MASTER else bool(visible),
+            "persisted": persisted if fid == GATE_MASTER else bool(persisted),
+        }
+
+    def gate_set(self, feature_id, enabled, persist=False):
+        if type(feature_id) is not int or (feature_id != GATE_MASTER and
+                                           not 1 <= feature_id <= 23):
+            raise ValueError("host gate_set is limited to feature_id 1..23 or master")
+        flags = (GATE_FLAG_ENABLE if enabled else 0) | (GATE_FLAG_PERSIST if persist else 0)
+        data, _ = self._request(GATE_SET, arg0=feature_id, arg1=flags)
+        if len(data) != 24:
+            raise ValueError("debug gate reply length differs")
+        fid, master_on, armed, visible, persisted, reserved = struct.unpack("<6I", data)
+        if reserved:
+            raise ValueError("debug gate reply reserved non-zero")
+        return {
+            "feature_id": fid,
+            "master_on": bool(master_on),
+            "armed": armed if fid == GATE_MASTER else bool(armed),
+            "visible": visible if fid == GATE_MASTER else bool(visible),
+            "persisted": bool(persisted) if fid != GATE_MASTER else persisted,
+        }
+
+    def diag_dump(self):
+        data, _ = self._request(DIAG_DUMP)
+        if len(data) != 16:
+            raise ValueError("debug diag dump reply length differs")
+        total, crc, dumped, reserved = struct.unpack("<4I", data)
+        if reserved:
+            raise ValueError("debug diag dump reserved non-zero")
+        return {"total_bytes": total, "crc32": f"0x{crc:08x}", "dumped": bool(dumped)}
+
+    def diag_read(self, dump=False, max_bytes=None):
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("diag read max_bytes must be non-negative")
+        dump_info = self.diag_dump() if dump else None
+        chunk_size = self._ensure_fs_chunk(max_bytes)
+        out = bytearray()
+        offset = 0
+        total = None
+        crc = 0
+        while max_bytes is None or offset < max_bytes:
+            want = chunk_size if max_bytes is None else min(chunk_size, max_bytes - offset)
+            data, _ = self._request(DIAG_READ, arg0=offset, arg1=want)
+            if len(data) < 16:
+                raise ValueError("short diag read reply")
+            r_off, r_len, r_total, r_crc = struct.unpack_from("<4I", data)
+            chunk = data[16:]
+            if r_off != offset or r_len != len(chunk):
+                raise ValueError("diag read chunk bounds differ")
+            total = r_total
+            crc = r_crc
+            out.extend(chunk)
+            offset += r_len
+            if r_len == 0 or offset >= r_total:
+                break
+        return {
+            "dumped": dump_info,
+            "total_bytes": total if total is not None else len(out),
+            "bytes": len(out),
+            "crc32": f"0x{crc:08x}",
+            "sha256": hashlib.sha256(out).hexdigest(),
+            "text": out.decode("utf-8", errors="replace"),
+        }
+
+    def flag_clear(self, backup=False):
+        flags = FLAG_CLEAR_BACKUP if backup else 0
+        data, _ = self._request(FLAG_CLEAR, arg0=flags)
+        if len(data) != 16:
+            raise ValueError("debug flag clear reply length differs")
+        existed, backed_up, cleared, reserved = struct.unpack("<4I", data)
+        if reserved:
+            raise ValueError("debug flag clear reserved non-zero")
+        return {"existed": bool(existed), "backed_up": bool(backed_up), "cleared": bool(cleared)}
+
+    def card_stat(self, name):
+        raw_name = validate_card_read_path(name)
+        data, _ = self._request(FS_STAT, arg1=len(raw_name), data=raw_name)
+        if len(data) != 56:
+            raise ValueError("debug fs stat reply length differs")
+        size, exists, flags, crc, reserved = struct.unpack_from("<QIIII", data)
+        sha = data[24:56].hex()
+        if reserved:
+            raise ValueError("debug fs stat reserved non-zero")
+        return {
+            "name": name,
+            "path": f"A:\\FENESTRA\\{name}",
+            "exists": bool(exists),
+            "size": size,
+            "flags": flags,
+            "crc32": f"0x{crc:08x}",
+            "sha256": sha,
+        }
+
+    def card_read_stream(self, name, writer, offset=0, max_bytes=None):
+        """Stream a card file into writer(chunk) without buffering the whole file."""
+        raw_name = validate_card_read_path(name)
+        if type(offset) is not int or offset < 0:
+            raise ValueError("card read offset must be non-negative")
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("card read max_bytes must be non-negative")
+        chunk_size = self._ensure_fs_chunk(max_bytes)
+        end = None if max_bytes is None else offset + max_bytes
+        total = None
+        written = 0
+        while end is None or offset < end:
+            want = chunk_size if end is None else min(chunk_size, end - offset)
+            data, _ = self._request(
+                FS_READ_CHUNK, arg0=want, address=offset, arg1=len(raw_name), data=raw_name)
+            if len(data) < 16:
+                raise ValueError("short fs read chunk reply")
+            r_off, r_len, r_total, r_crc = struct.unpack_from("<4I", data)
+            chunk = data[16:]
+            if r_off != (offset & 0xFFFFFFFF) or r_len != len(chunk):
+                raise ValueError("fs read chunk bounds differ")
+            if (zlib.crc32(chunk) & 0xFFFFFFFF) != r_crc:
+                raise ValueError("fs read chunk crc32 mismatch")
+            total = r_total
+            if chunk:
+                writer(chunk)
+                written += r_len
+                offset += r_len
+            if r_len == 0 or offset >= r_total:
+                break
+        return written, total if total is not None else written
+
+    def card_read_range(self, name, offset=0, max_bytes=None):
+        out = bytearray()
+        _written, total = self.card_read_stream(name, out.extend, offset, max_bytes)
+        return bytes(out), total
+
+    def card_read(self, name, max_bytes=None):
+        return self.card_read_range(name, 0, max_bytes)
+
+    def card_list(self, dir_name=""):
+        if dir_name and not _card_dir_valid(dir_name):
+            raise ValueError(f"invalid card directory: {dir_name!r}")
+        raw_dir = dir_name.encode("ascii")
+        cursor = 0
+        entries = []
+        total = None
+        while True:
+            data, _ = self._request(FS_LIST, arg0=cursor, arg1=len(raw_dir), data=raw_dir)
+            if len(data) < 8:
+                raise ValueError("short fs list page")
+            page_total, count = struct.unpack_from("<II", data, 0)
+            if total is None:
+                total = page_total
+            if (page_total != total or count > FS_LIST_PAGE or
+                    len(data) != 8 + count * 64):
+                raise ValueError("fs list page geometry differs")
+            for index in range(count):
+                record = data[8 + index * 64:8 + (index + 1) * 64]
+                name = record[:48].split(b"\0", 1)[0].decode("ascii", "replace")
+                size, flags, reserved = struct.unpack_from("<QII", record, 48)
+                if reserved:
+                    raise ValueError("fs list record reserved non-zero")
+                entries.append({
+                    "name": name,
+                    "size": size,
+                    "is_dir": bool(flags & 1),
+                    "is_backup": bool(flags & 2),
+                })
+            cursor += count
+            if not count or cursor >= total:
+                break
+        return {"dir": dir_name, "total": total or 0, "entries": entries}
+
+    def card_backups(self, name=None):
+        raw_filter = validate_card_name(name) if name else b""
+        cursor = 0
+        entries = []
+        total = None
+        while True:
+            data, _ = self._request(FS_BACKUPS, arg0=cursor, arg1=len(raw_filter), data=raw_filter)
+            if len(data) < 8:
+                raise ValueError("short fs backups page")
+            page_total, count = struct.unpack_from("<II", data, 0)
+            if total is None:
+                total = page_total
+            if page_total != total or count > FS_LIST_PAGE or len(data) != 8 + count * 64:
+                raise ValueError("fs backups page geometry differs")
+            for index in range(count):
+                record = data[8 + index * 64:8 + (index + 1) * 64]
+                target = record[:48].split(b"\0", 1)[0].decode("ascii", "replace")
+                sequence, flags = struct.unpack_from("<II", record, 48)
+                size = struct.unpack_from("<Q", record, 56)[0]
+                entries.append({
+                    "target": target,
+                    "sequence": sequence,
+                    "flags": flags,
+                    "size": size,
+                })
+            cursor += count
+            if not count or cursor >= total:
+                break
+        return {"filter": name or "", "total": total or 0, "backups": entries}
+
+    def card_delete(self, name):
+        raw_name = validate_card_name(name)
+        data, _ = self._request(FS_DELETE, arg1=len(raw_name), data=raw_name)
+        if len(data) != 16:
+            raise ValueError("debug fs delete reply length differs")
+        existed, backed_up, removed, reserved = struct.unpack("<4I", data)
+        if reserved:
+            raise ValueError("debug fs delete reserved non-zero")
+        return {
+            "name": name,
+            "existed": bool(existed),
+            "backed_up": bool(backed_up),
+            "removed": bool(removed),
+        }
+
+    def card_rollback(self, name):
+        raw_name = validate_card_name(name)
+        data, _ = self._request(FS_ROLLBACK, arg1=len(raw_name), data=raw_name)
+        if len(data) != 56:
+            raise ValueError("debug fs rollback reply length differs")
+        size, exists, flags, crc, reserved = struct.unpack_from("<QIIII", data)
+        if reserved:
+            raise ValueError("debug fs rollback reserved non-zero")
+        return {
+            "name": name,
+            "exists": bool(exists),
+            "size": size,
+            "flags": flags,
+            "crc32": f"0x{crc:08x}",
+            "sha256": data[24:56].hex(),
+        }
+
+    def card_audit(self, max_bytes=None):
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("audit read bounds differ")
+        chunk_size = self._ensure_fs_chunk(max_bytes)
+        out = bytearray()
+        offset = 0
+        total = None
+        while max_bytes is None or offset < max_bytes:
+            want = chunk_size if max_bytes is None else min(chunk_size, max_bytes - offset)
+            data, _ = self._request(FS_AUDIT, address=offset, arg1=want)
+            if len(data) < 16:
+                raise ValueError("short fs audit reply")
+            r_off, r_len, r_total, r_crc = struct.unpack_from("<4I", data)
+            chunk = data[16:]
+            if r_off != (offset & 0xFFFFFFFF) or r_len != len(chunk):
+                raise ValueError("fs audit chunk bounds differ")
+            if (zlib.crc32(chunk) & 0xFFFFFFFF) != r_crc:
+                raise ValueError("fs audit chunk crc32 mismatch")
+            total = r_total
+            out.extend(chunk)
+            offset += r_len
+            if r_len == 0 or offset >= r_total:
+                break
+        return {
+            "total_bytes": total if total is not None else len(out),
+            "bytes": len(out),
+            "sha256": hashlib.sha256(out).hexdigest(),
+            "text": out.decode("utf-8", errors="replace"),
+        }
+
+    def card_abort(self, session_id):
+        data, _ = self._request(FS_WRITE_ABORT, arg0=session_id)
+        if len(data) != 16:
+            raise ValueError("debug fs abort reply length differs")
+        sid, max_chunk, active, cleaned = struct.unpack("<4I", data)
+        return {"session_id": sid, "active": bool(active), "cleaned": bool(cleaned)}
+
+    def card_write(self, name, payload, *, check_mode=FS_CHECK_CRC32 | FS_CHECK_SHA256):
+        raw_name = validate_card_name(name)
+        payload = bytes(payload)
+        self._ensure_fs_chunk(len(payload))
+        expected_crc = zlib.crc32(payload) & 0xFFFFFFFF
+        expected_sha = hashlib.sha256(payload).digest()
+        desc = struct.pack(
+            "<QIIII32s48s",
+            len(payload), expected_crc, check_mode, len(raw_name), 0,
+            expected_sha, raw_name.ljust(FS_MAX_NAME, b"\0"),
+        )
+        data, _ = self._request(FS_WRITE_BEGIN, arg1=len(desc), data=desc)
+        if len(data) != 16:
+            raise ValueError("debug fs begin reply length differs")
+        sid, max_chunk, active, _ = struct.unpack("<4I", data)
+        if not active or max_chunk == 0 or max_chunk > max(FS_CHUNK, getattr(self, "fs_chunk", FS_CHUNK)):
+            raise ValueError("invalid fs write session")
+        try:
+            offset = 0
+            while offset < len(payload):
+                chunk = payload[offset:offset + max_chunk]
+                resp, _ = self._request(
+                    FS_WRITE_CHUNK, arg0=sid, address=offset, arg1=len(chunk), data=chunk)
+                if len(resp) != 16:
+                    raise ValueError("debug fs chunk reply length differs")
+                offset += len(chunk)
+            commit, _ = self._request(FS_WRITE_COMMIT, arg0=sid)
+        except Exception:
+            try:
+                self.card_abort(sid)
+            except Exception:
+                pass
+            raise
+        if len(commit) != 56:
+            raise ValueError("debug fs commit reply length differs")
+        size, exists, flags, crc, reserved = struct.unpack_from("<QIIII", commit)
+        if reserved or not exists or size != len(payload) or commit[24:56] != expected_sha:
+            try:
+                self.card_rollback(name)
+            except Exception:
+                pass
+            raise ValueError("debug fs commit readback verification failed")
+        return {
+            "name": name,
+            "path": f"A:\\FENESTRA\\{name}",
+            "session_id": sid,
+            "exists": bool(exists),
+            "size": size,
+            "crc32": f"0x{crc:08x}",
+            "sha256": commit[24:56].hex(),
+        }
+
+    def ui_key(self, code):
+        return self.key(code)
+
+    def ui_tap(self, norm_x, norm_y, action="tap"):
+        if not (0 <= norm_x <= UI_NORM_MAX and 0 <= norm_y <= UI_NORM_MAX):
+            raise ValueError(f"normalized coordinates must be 0..{UI_NORM_MAX}")
+        if action not in UI_ACTIONS:
+            raise ValueError(f"unknown ui tap action: {action!r}")
+        packed = (norm_y << 16) | norm_x
+        data, _ = self._request(UI_TAP, arg0=packed, arg1=UI_ACTIONS[action])
+        if len(data) != 20:
+            raise ValueError("debug ui tap reply length differs")
+        rx, ry, act, injected, preimage_ok = struct.unpack("<5I", data)
+        return {
+            "norm_x": rx, "norm_y": ry, "action": action,
+            "injected": bool(injected), "preimage_ok": bool(preimage_ok),
+        }
+
+    def ui_goto(self, page):
+        page_id = parse_ui_page(page) if isinstance(page, str) else int(page)
+        if page_id <= 0 or page_id > 0xFFFFFFFF:
+            raise ValueError("ui page id must be positive uint32")
+        data, _ = self._request(UI_GOTO, arg0=page_id)
+        if len(data) != 16:
+            raise ValueError("debug ui goto reply length differs")
+        pid, accepted, preimage_ok, reserved = struct.unpack("<4I", data)
+        if reserved:
+            raise ValueError("debug ui goto reserved non-zero")
+        return {
+            "page_id": pid, "page_hex": f"0x{pid:x}",
+            "accepted": bool(accepted), "preimage_ok": bool(preimage_ok),
+        }
+
+    def ui_state(self):
+        data, _ = self._request(UI_STATE)
+        if len(data) != 32:
+            raise ValueError("debug ui state reply length differs")
+        page_id, selected_row, rows, master_on, armed_mask, flags, preimage_ok, reserved = \
+            struct.unpack("<8I", data)
+        if reserved:
+            raise ValueError("debug ui state reserved non-zero")
+        return {
+            "page_id": page_id,
+            "page_hex": f"0x{page_id:x}",
+            "selected_row": selected_row,
+            "rows": rows,
+            "master_on": bool(master_on),
+            "armed_mask": f"0x{armed_mask:08x}",
+            "menu_installed": bool(flags & 1),
+            "ui_tap_confirmed": bool(flags & 2),
+            "ui_goto_confirmed": bool(flags & 4),
+            "ui_key_confirmed": bool(flags & 8),
+            "preimage_ok": bool(preimage_ok),
+        }
+
     def probe_write(self, offset, data):
         data = bytes(data)
         if type(offset) is not int or offset < 0 or not data or offset + len(data) > PROBE_BYTES:
@@ -865,6 +1532,8 @@ def forbidden_command(name):
 READ_ONLY_COMMANDS = {
     "diagnose", "doctor", "smoke", "status", "registers", "read", "modules",
     "logs", "menu", "config-get", "probe-read", "watch", "tail-log",
+    "gate-get", "card-stat", "card-get", "card-list", "card-backups",
+    "card-audit", "ui-state", "plugin-results",
 }
 
 
@@ -1636,7 +2305,11 @@ def main(argv=None):
         "status", "registers", "read", "modules", "logs", "menu", "trigger",
         "key", "toggle", "run-test", "config-get", "config-set",
         "probe-read", "probe-write", "pipeline", "diagnose", "doctor", "smoke",
-        "watch", "tail-log", "dashboard"}))
+        "watch", "tail-log", "dashboard",
+        "gate-get", "gate-set", "diag-read", "flag-clear",
+        "card-stat", "card-get", "card-put", "card-list", "card-delete",
+        "card-backups", "card-rollback", "card-audit",
+        "ui-key", "ui-tap", "ui-goto", "ui-state", "plugin-results"}))
     parser.add_argument("--address", type=lambda value: int(value, 0))
     parser.add_argument("--length", type=lambda value: int(value, 0), default=256)
     parser.add_argument("--output", type=Path)
@@ -1655,6 +2328,22 @@ def main(argv=None):
     parser.add_argument("--value", type=lambda value: int(value, 0))
     parser.add_argument("--offset", type=lambda value: int(value, 0))
     parser.add_argument("--hex", dest="hex_text")
+    parser.add_argument("--feature", default="master",
+                        help="gate-get: feature id 1..31 or master; gate-set: 1..23 or master")
+    parser.add_argument("--persist", action="store_true",
+                        help="gate-set: persist change to GATE.CFG")
+    parser.add_argument("--dump", action="store_true",
+                        help="diag-read: trigger DIAG.TXT export before reading")
+    parser.add_argument("--backup", action="store_true",
+                        help="flag-clear: back up B_236BBD.FLG to .BAK before delete")
+    parser.add_argument("--name", help="card-stat/card-get/card-put/card-delete/card-rollback/card-list/card-backups: path inside A:\\FENESTRA\\")
+    parser.add_argument("--input", dest="input_path", type=Path,
+                        help="card-put: local source file path")
+    parser.add_argument("--x", type=int, help="ui-tap: normalized X (0..10000)")
+    parser.add_argument("--y", type=int, help="ui-tap: normalized Y (0..10000)")
+    parser.add_argument("--tap-action", choices=sorted(UI_ACTIONS), default="tap",
+                        help="ui-tap: tap/press/release")
+    parser.add_argument("--page", help="ui-goto: setup/fenestra/h265/nraw/desqueeze or page id")
     parser.add_argument("--json", action="store_true",
                         help="emit deterministic JSON (the default; explicit for wrappers)")
     parser.add_argument("--keys", help="comma-separated whitelist keys for pipeline")
@@ -1699,14 +2388,31 @@ def main(argv=None):
     if args.command == "read":
         if args.address is None or not 0 <= args.address < 1 << 64:
             parser.error("read requires a uint64 --address")
-        if not 1 <= args.length <= MAX_CLI_READ or args.address + args.length > 1 << 64:
-            parser.error(f"read requires --length 1..{MAX_CLI_READ} within uint64")
+        if args.length < 1 or args.address + args.length > 1 << 64:
+            parser.error("read requires positive --length within uint64")
         if args.output is not None and (args.output.exists() or args.output.is_symlink()):
             parser.error("--output must not already exist")
+    elif args.command == "card-get":
+        if not args.name:
+            parser.error("card-get requires --name")
+        if args.output is not None and (args.output.exists() or args.output.is_symlink()):
+            parser.error("--output must not already exist")
+    elif args.command == "card-list":
+        if args.name is not None and ("/" in args.name or "\\" in args.name):
+            parser.error("card-list --name is a single directory name")
+    elif args.command == "card-delete":
+        if not args.name:
+            parser.error("card-delete requires --name")
+    elif args.command == "card-backups":
+        if args.output is not None:
+            parser.error("--output is not valid with card-backups")
+    elif args.command == "card-rollback":
+        if not args.name:
+            parser.error("card-rollback requires --name")
     elif args.address is not None or args.output is not None:
-        parser.error("--address/--output are only valid with read")
-    if args.command != "modules" and args.page_size != 8:
-        parser.error("--page-size is only valid with modules")
+        parser.error("--address/--output are only valid with read (or --output with card-get)")
+    if args.command not in ("modules", "plugin-results") and args.page_size != 8:
+        parser.error("--page-size is only valid with modules or plugin-results")
     if args.command not in ("logs", "tail-log") and args.after:
         parser.error("--after is only valid with logs or tail-log")
     if args.command != "logs" and (args.count != 8 or args.all_records):
@@ -1716,22 +2422,51 @@ def main(argv=None):
             parser.error("--after must be a uint64 log cursor (0..18446744073709551615)")
         if not 1 <= args.count <= 8:
             parser.error("--count must be 1..8 (use --all to fetch all buffered log records)")
-    if args.command == "modules" and not 1 <= args.page_size <= 8:
+    if args.command in ("modules", "plugin-results") and not 1 <= args.page_size <= 8:
         parser.error("--page-size must be 1..8")
     if args.command != "trigger" and (args.action != "selftest" or args.no_wait):
         parser.error("--action/--no-wait are only valid with trigger")
-    if args.command == "key" and args.code is None:
-        parser.error("key requires --code")
-    if args.command != "key" and args.code is not None:
-        parser.error("--code is only valid with key")
+    if args.command in ("key", "ui-key") and args.code is None:
+        parser.error(f"{args.command} requires --code")
+    if args.command not in ("key", "ui-key") and args.code is not None:
+        parser.error("--code is only valid with key/ui-key")
     if args.command == "toggle":
         if not args.module or args.state is None:
             parser.error("toggle requires --module and --state")
+    elif args.command == "gate-set":
+        if args.state is None:
+            parser.error("gate-set requires --state on|off")
     elif args.command == "pipeline":
         if args.state is not None:
-            parser.error("--state is only valid with toggle")
+            parser.error("--state is only valid with toggle/gate-set")
     elif args.module is not None or args.state is not None:
-        parser.error("--module/--state are only valid with toggle")
+        parser.error("--module/--state are only valid with toggle/gate-set")
+    if args.command in ("card-stat", "card-get", "card-put") and not args.name:
+        parser.error(f"{args.command} requires --name")
+    if args.command not in (
+            "card-stat", "card-get", "card-put", "card-list",
+            "card-delete", "card-backups", "card-rollback") and args.name is not None:
+        parser.error("--name is only valid with card-* commands")
+    if args.command == "card-put" and (args.input_path is None or not args.input_path.is_file()):
+        parser.error("card-put requires an existing --input file")
+    if args.command != "card-put" and args.input_path is not None:
+        parser.error("--input is only valid with card-put")
+    if args.command == "ui-tap" and (args.x is None or args.y is None):
+        parser.error("ui-tap requires --x and --y")
+    if args.command != "ui-tap" and (args.x is not None or args.y is not None or args.tap_action != "tap"):
+        parser.error("--x/--y/--tap-action are only valid with ui-tap")
+    if args.command == "ui-goto" and not args.page:
+        parser.error("ui-goto requires --page")
+    if args.command != "ui-goto" and args.page is not None:
+        parser.error("--page is only valid with ui-goto")
+    if args.command not in ("gate-get", "gate-set") and args.feature != "master":
+        parser.error("--feature is only valid with gate-get/gate-set")
+    if args.command != "gate-set" and args.persist:
+        parser.error("--persist is only valid with gate-set")
+    if args.command != "diag-read" and args.dump:
+        parser.error("--dump is only valid with diag-read")
+    if args.command != "flag-clear" and args.backup:
+        parser.error("--backup is only valid with flag-clear")
     if args.command == "run-test" and not args.target:
         parser.error("run-test --target cannot be empty")
     if args.command != "run-test" and args.target != "all":
@@ -1915,6 +2650,8 @@ def main(argv=None):
                     result["hex"] = data.hex()
             elif args.command == "modules":
                 result = bridge.modules(args.page_size)
+            elif args.command == "plugin-results":
+                result = bridge.plugin_results(args.page_size)
             elif args.command == "logs":
                 result = bridge.logs(args.after, args.count, args.all_records)
             elif args.command == "menu":
@@ -1941,6 +2678,55 @@ def main(argv=None):
                 }
             elif args.command == "probe-write":
                 result = bridge.probe_write(args.offset, probe_data)
+            elif args.command == "gate-get":
+                fid = GATE_MASTER if args.feature.lower() == "master" else int(args.feature, 0)
+                result = bridge.gate_get(fid)
+            elif args.command == "gate-set":
+                fid = GATE_MASTER if args.feature.lower() == "master" else int(args.feature, 0)
+                result = bridge.gate_set(fid, args.state == "on", persist=args.persist)
+            elif args.command == "diag-read":
+                result = bridge.diag_read(dump=args.dump)
+            elif args.command == "flag-clear":
+                result = bridge.flag_clear(backup=args.backup)
+            elif args.command == "card-stat":
+                result = bridge.card_stat(args.name)
+            elif args.command == "card-get":
+                data, total = bridge.card_read(args.name)
+                result = {
+                    "name": args.name,
+                    "path": f"A:\\FENESTRA\\{args.name}",
+                    "total_bytes": total,
+                    "bytes": len(data),
+                    "crc32": f"0x{(zlib.crc32(data) & 0xFFFFFFFF):08x}",
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+                if args.output is not None:
+                    with args.output.open("xb") as stream:
+                        stream.write(data)
+                    result["output"] = str(args.output.resolve())
+                else:
+                    result["hex"] = data.hex()
+            elif args.command == "card-put":
+                payload = args.input_path.read_bytes()
+                result = bridge.card_write(args.name, payload)
+            elif args.command == "card-list":
+                result = bridge.card_list(args.name or "")
+            elif args.command == "card-delete":
+                result = bridge.card_delete(args.name)
+            elif args.command == "card-backups":
+                result = bridge.card_backups(args.name)
+            elif args.command == "card-rollback":
+                result = bridge.card_rollback(args.name)
+            elif args.command == "card-audit":
+                result = bridge.card_audit()
+            elif args.command == "ui-key":
+                result = bridge.ui_key(args.code)
+            elif args.command == "ui-tap":
+                result = bridge.ui_tap(args.x, args.y, args.tap_action)
+            elif args.command == "ui-goto":
+                result = bridge.ui_goto(args.page)
+            elif args.command == "ui-state":
+                result = bridge.ui_state()
             elif args.command == "smoke":
                 result = bridge.smoke_snapshot()
             else:
