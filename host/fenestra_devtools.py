@@ -58,20 +58,36 @@ def open_session(args, *, require_bridge=True):
     stack = ExitStack()
     timeout = 10.0 if args.timeout is None else args.timeout
     timeout_ms = int(timeout * 1000)
+    if not 1 <= timeout_ms <= 300000:
+        raise ValueError("timeout must be between 0.001 and 300 seconds")
+    standard_only = not require_bridge and args.no_fenestra
     try:
         if getattr(args, "usbip", None):
             from ptp_usbip import UsbIpPtp
             transport = stack.enter_context(UsbIpPtp(
                 args.usbip, timeout_ms=timeout_ms, wait_for_boot=args.timeout is None))
         else:
+            from ptp_contract import NoUsbDevice
             from ptp_transport import open_transport
-            transport = stack.enter_context(open_transport(
-                serial=args.serial,
-                device_index=args.device_index,
-                timeout_ms=timeout_ms if args.timeout is not None else None,
-                detach_kernel_driver=args.detach_kernel_driver,
-            ))
-        if not require_bridge and args.no_fenestra:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    transport = stack.enter_context(open_transport(
+                        serial=args.serial,
+                        device_index=args.device_index,
+                        timeout_ms=timeout_ms if args.timeout is not None else None,
+                        detach_kernel_driver=args.detach_kernel_driver,
+                    ))
+                    break
+                except NoUsbDevice:
+                    # Only a standard read may wait for a device to appear.
+                    remaining = deadline - time.monotonic()
+                    if not standard_only or remaining <= 0:
+                        raise
+                    time.sleep(min(0.25, remaining))
+                    if time.monotonic() >= deadline:
+                        raise
+        if standard_only:
             yield transport, None, None, None
             return
         client = Client(transport, timeout=min(300.0, max(3.0, timeout)))
@@ -693,7 +709,8 @@ def build_parser():
     parser.add_argument("--detach-kernel-driver", action="store_true")
     parser.add_argument("--timeout", type=float,
                         help="seconds for FXP2 and USB transfers (WinUSB, PyUSB or USB/IP). "
-                             "Default FXP2 and USB/IP 10, first USB/IP command up to 180")
+                             "Default FXP2 and USB/IP 10, USB/IP enumeration and first command "
+                             "share 180. Standard-only native reads wait for a camera up to 10 seconds by default.")
     parser.add_argument("--debug", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
 

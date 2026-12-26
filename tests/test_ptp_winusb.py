@@ -427,6 +427,35 @@ class EnumerationTests(WinUsbFixture):
 class TransportSelectionTests(WinUsbFixture):
     """Windows picks WinUSB only when WPD exposes zero Nikon interfaces."""
 
+    def test_empty_enumeration_is_distinct_from_wrong_target(self):
+        import ptp_transport, ptp_usb, ptp_wpd
+        from ptp_contract import NoUsbDevice
+        from unittest import mock
+        with mock.patch.object(ptp_wpd, 'enumerate_wpd_interfaces', return_value=[]), \
+                mock.patch.object(ptp_wpd, 'WpdPtp') as wpd:
+            self.assertEqual(ptp_transport._wpd_interface_paths(), [])
+            wpd.assert_not_called()
+        wpd = ptp_wpd.WpdPtp.__new__(ptp_wpd.WpdPtp)
+        wpd.serial = wpd.device_index = None
+        with mock.patch.object(ptp_wpd, 'enumerate_wpd_interfaces', return_value=[]), self.assertRaises(NoUsbDevice):
+            wpd.__enter__()
+        for select in [winusb.WinUsbPtp.select_match, ptp_usb.UsbPtp()._select_device]:
+            with self.assertRaises(NoUsbDevice):
+                select([])
+            with self.assertRaises(RuntimeError) as err:
+                select(['first', 'second'])
+            self.assertNotIsInstance(err.exception, NoUsbDevice)
+
+    def test_pyusb_coalesced_packets_survive_buffer_release(self):
+        import ptp_usb
+        transport = ptp_usb.UsbPtp()
+        transport.buffer.extend(struct.pack('<IHHI', 15, 2, 0x1001, 1) + b'abc' +
+                                struct.pack('<IHHI', 12, 3, 0x2001, 1))
+        data = transport._container(1, 3, 0)
+        self.assertEqual(transport._container(1, 0, 0), (3, 0x2001, b''))
+        self.assertEqual(data, (2, 0x1001, b'abc'))
+        self.assertFalse(transport.buffer)
+
     def _select(self, wpd_paths):
         import ptp_transport
         from unittest import mock

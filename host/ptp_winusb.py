@@ -17,7 +17,7 @@ import uuid
 
 from ptp_client import PtpError
 from ptp_contract import (
-    check_profile, device_info, identify, nikon_interface, validate_transfer,
+    NoUsbDevice, check_profile, device_info, identify, nikon_interface, validate_transfer,
 )
 from fenestra_card_ptp import MAX_STANDARD_OBJECT, STANDARD_READ_OPS
 
@@ -443,7 +443,7 @@ class WinUsbPtp:
     @staticmethod
     def select_match(matches, *, serial=None, device_index=None):
         if not matches:
-            raise RuntimeError("no Nikon WinUSB device found")
+            raise NoUsbDevice("no Nikon WinUSB device found")
         if serial is not None:
             needle = str(serial).strip().lower()
             if not needle:
@@ -653,7 +653,7 @@ class WinUsbPtp:
         if length < 12 or length > limit or kind not in (2, 3) or transaction != tid:
             raise ValueError("PTP container identity/type/length differs")
         fill(length)
-        payload = bytes(self.buffer[12:length])
+        payload = bytes(memoryview(self.buffer)[12:length])
         del self.buffer[:length]
         if kind == 3 and len(payload) % 4:
             raise ValueError("PTP response parameter alignment")

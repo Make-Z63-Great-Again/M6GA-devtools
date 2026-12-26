@@ -8,7 +8,7 @@ import secrets
 import struct
 import time
 from ptp_client import PtpError
-from ptp_contract import check_profile,device_info,identify,validate_transfer
+from ptp_contract import NoUsbDevice,check_profile,device_info,identify,validate_transfer
 from fenestra_card_ptp import MAX_STANDARD_OBJECT, STANDARD_READ_OPS
 
 HEADER=struct.Struct('<IHHI')
@@ -36,7 +36,7 @@ class UsbPtp:
         except Exception:return None
 
     def _select_device(self,matches):
-        if not matches:raise RuntimeError('no Nikon USB device found')
+        if not matches:raise NoUsbDevice('no Nikon USB device found')
         if self.serial is not None:
             wanted=str(self.serial).strip()
             found=[d for d in matches if (self._device_serial(d) or '').strip()==wanted]
@@ -125,7 +125,7 @@ class UsbPtp:
         limit=maximum+12 if kind==2 else 32
         if length<12 or length>limit or kind not in (2,3) or transaction!=tid:
             raise ValueError('PTP container identity/type/length differs')
-        fill(length);payload=bytes(self.buffer[12:length]);del self.buffer[:length]
+        fill(length);payload=bytes(memoryview(self.buffer)[12:length]);del self.buffer[:length]
         if kind==3 and len(payload)%4:raise ValueError('PTP response parameter alignment')
         return kind,code,payload
 

@@ -10,7 +10,7 @@ import os
 import sys
 from pathlib import Path
 import uuid
-from ptp_contract import MAX_FRAME,check_profile,identify,nikon_interface,validate_transfer
+from ptp_contract import MAX_FRAME,NoUsbDevice,check_profile,identify,nikon_interface,validate_transfer
 from fenestra_card_ptp import MAX_STANDARD_OBJECT, STANDARD_READ_OPS
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -422,6 +422,8 @@ class WpdPtp:
     def __enter__(self):
         paths=enumerate_wpd_interfaces()
         report=diagnose_wpd(serial=self.serial,device_index=self.device_index,paths=paths)
+        if not report['nikon_interfaces']:
+            raise NoUsbDevice('no Nikon WPD device found')
         if report['selected'] is None:
             detail=report['selection_error'] or '; '.join(report['hints']) or 'no matching interface'
             raise RuntimeError('Nikon WPD/PTP device unavailable: '+detail)

@@ -22,6 +22,7 @@ from fenestra_card_ptp import (
     parse_storage_info, safe_output_path,
 )
 from ptp_client import Client, PtpError
+from ptp_contract import NoUsbDevice
 import z63_debug_cli as cli
 import ptp_wpd
 
@@ -277,6 +278,48 @@ class FakeSession:
 
 
 class StandardPtpTests(unittest.TestCase):
+    @unittest.mock.patch('fenestra_devtools.time.sleep')
+    @unittest.mock.patch('ptp_transport.open_transport')
+    def test_wait_only_for_missing_native_device(self, factory, sleep):
+        args = devtools.build_parser().parse_args([
+            '--serial', 'camera', 'read-all', '--no-fenestra', '--output', 'unused'])
+        missing = unittest.mock.MagicMock()
+        missing.__enter__.side_effect = NoUsbDevice
+        ready = unittest.mock.MagicMock()
+        factory.side_effect = [missing, ready]
+        with devtools.open_session(args, require_bridge=False) as (transport, *rest):
+            self.assertIs(transport, ready.__enter__.return_value)
+            self.assertEqual(rest, [None, None, None])
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual(factory.call_args_list[0], factory.call_args_list[1])
+        self.assertEqual(factory.call_args.kwargs['serial'], 'camera')
+        ready.__exit__.assert_called_once()
+
+    @unittest.mock.patch('fenestra_devtools.time.sleep')
+    @unittest.mock.patch('ptp_transport.open_transport')
+    def test_never_retry_ambiguous_devices_or_transactions(self, factory, sleep):
+        for command, exc in [(['doctor'], NoUsbDevice),
+                             (['read-all', '--no-fenestra', '--output', 'unused'], RuntimeError),
+                             (['read-all', '--no-fenestra', '--output', 'unused'], TimeoutError)]:
+            args = devtools.build_parser().parse_args(command)
+            factory.return_value.__enter__.side_effect = exc
+            with self.assertRaises(exc), devtools.open_session(args, require_bridge=args.command == 'doctor'):
+                self.fail('unexpected session')
+        sleep.assert_not_called()
+        self.assertEqual(factory.call_count, 3)
+
+    @unittest.mock.patch('fenestra_devtools.time.monotonic', side_effect=[0, 0.125, 0.25])
+    @unittest.mock.patch('fenestra_devtools.time.sleep')
+    @unittest.mock.patch('ptp_transport.open_transport')
+    def test_native_enumeration_expires_before_next_probe(self, factory, sleep, clock):
+        args = devtools.build_parser().parse_args([
+            '--timeout', '0.25', 'read-all', '--no-fenestra', '--output', 'unused'])
+        factory.return_value.__enter__.side_effect = NoUsbDevice
+        with self.assertRaises(NoUsbDevice), devtools.open_session(args, require_bridge=False):
+            self.fail('unexpected session')
+        sleep.assert_called_once_with(0.125)
+        factory.assert_called_once()
+
     def test_empty_slot_is_listed_without_sending_storage_requests(self):
         transport = FakeStandardTransport()
         reader = StandardCardReader(transport)
