@@ -294,7 +294,10 @@ class DebugStreamTests(unittest.TestCase):
                 self.bridge.plugin_results()
 
     def test_default_pipeline_restores_overlay_on_interrupted_toggle(self):
-        self.server.modules[0]["name"] = b"af_overlay.wlm"
+        self.server.modules[0]["name"] = b"afoverly.wlm"
+        self.server.modules[1]["name"] = b"dbgbrdg.wlm"
+        self.assertEqual(self.bridge.resolve_module("debug_bridge")["index"], 1)
+        self.assertEqual(self.bridge.resolve_module("af_overlay")["index"], 0)
         original = self.bridge.toggle
 
         def interrupt(module, state):

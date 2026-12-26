@@ -77,7 +77,7 @@ def open_session(args, *, require_bridge=True):
             raise RuntimeError(
                 "endpoint does not advertise FDBG card operations (op 10); "
                 "v0.4.0-alpha.3 exposes core PTP ops only and alpha.4 requires "
-                "debug_bridge.wlm loaded and enabled (use "
+                "dbgbrdg.wlm (debug_bridge) loaded and enabled (use "
                 "ptp_client.py hello/identity/status or "
                 "read-all --no-fenestra)"
             )
@@ -381,7 +381,7 @@ def _doctor_checks(bridge, *, require_write=False):
     add("preimage_ok", bool(status.get("preimage_ok")))
     add("debug_enabled", bool(status.get("enabled")))
     add("module_attached", bool(status.get("attached")),
-        hint="ensure debug_bridge.wlm is activated and the Fenestra master is on")
+        hint="ensure dbgbrdg.wlm (debug_bridge) is activated and the Fenestra master is on")
     add("write_permission", bool(status.get("write_enabled")),
         hint="Fenestra menu > System > Developer Mode (开发者模式); default off, host cannot enable")
     gate_master = _gate_or_none(bridge, 0xFFFFFFFF)

@@ -40,6 +40,9 @@ V04_BITS = {
     32: 'dehaze',
     33: 'noiseflt',
     34: 'burst_c40',
+    35: 'raw_precapture',
+    36: 'nraw_opengate',
+    37: 'item51.nlog_nr',
 }
 V04_VOLATILE_DEV_BITS = frozenset((21, 30))
 V04_DEFAULT_BITS = frozenset((14, 31))

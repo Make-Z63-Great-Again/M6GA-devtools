@@ -220,6 +220,7 @@ WLM_IDS = (
 
 def _canonical_wlm_name(name):
     stem = str(name).strip().lower().removesuffix(".wlm")
+    stem = {"dbgbrdg": "debug_bridge", "afoverly": "af_overlay"}.get(stem, stem)
     if stem in WLM_IDS:
         return stem
     matches = [candidate for candidate in WLM_IDS if len(stem) >= 10 and candidate.startswith(stem)]
@@ -907,8 +908,8 @@ class DebugBridgeClient:
 
     def gate_get(self, feature_id=GATE_MASTER):
         if type(feature_id) is not int or (feature_id != GATE_MASTER and
-                                           not 1 <= feature_id <= 35):
-            raise ValueError("gate feature_id must be 1..35 or master (0xffffffff)")
+                                           not 1 <= feature_id <= 38):
+            raise ValueError("gate feature_id must be 1..38 or master (0xffffffff)")
         data, _ = self._request(GATE_GET, arg0=feature_id)
         if len(data) != 24:
             raise ValueError("debug gate reply length differs")
@@ -1572,7 +1573,7 @@ def _status_hints(status):
             "USB debug is disabled (default on boot). Enable it explicitly in the camera menu.")
     if not status.get("attached", True):
         hints.append(
-            "status.attached=false: verify debug_bridge.wlm is loaded, GATE.CFG enables Fenestra, "
+            "status.attached=false: verify dbgbrdg.wlm (debug_bridge) is loaded, GATE.CFG enables Fenestra, "
             "and Developer Mode is enabled in the camera menu.")
     modules = status.get("modules")
     if isinstance(modules, dict) and modules.get("total", 0) == 0:
@@ -1606,7 +1607,7 @@ def _connection_hint(error):
     if "permission" in text or "access" in text or "claim" in text:
         return "Close applications that may own the camera and verify OS permission for the PTP interface."
     if "debug bridge" in text or "protocol" in text or "advertise" in text:
-        return "Confirm the C2.01 debug_bridge.wlm is loaded and both Fenestra and Developer Mode are enabled."
+        return "Confirm the C2.01 dbgbrdg.wlm (debug_bridge) is loaded and both Fenestra and Developer Mode are enabled."
     return "Run `z63-debug diagnose` and verify the USB connection, selected device and firmware build."
 
 
@@ -2355,7 +2356,7 @@ def main(argv=None):
     parser.add_argument("--offset", type=lambda value: int(value, 0))
     parser.add_argument("--hex", dest="hex_text")
     parser.add_argument("--feature", default="master",
-                        help="gate-get: feature id 1..35 or master; gate-set: 1..23 or master")
+                        help="gate-get: feature id 1..38 or master; gate-set: 1..23 or master")
     parser.add_argument("--persist", action="store_true",
                         help="gate-set: persist change to GATE.CFG")
     parser.add_argument("--dump", action="store_true",

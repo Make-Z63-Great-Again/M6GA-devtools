@@ -110,11 +110,12 @@ class SafetyTests(unittest.TestCase):
         self.expect(defaults, 'v0.4', 1, 'MASTER_ON',
                     'bit=14 zh_font DEFAULT_ON', 'bit=31 safe_format DEFAULT_ON')
 
-        dev_and_hi = signed(struct.pack('<8sIII', b'FXGT4', 0, (1 << 21) | (1 << 30), 0x7))
+        dev_and_hi = signed(struct.pack('<8sIII', b'FXGT4', 0, (1 << 21) | (1 << 30), 0x3f))
         self.expect(dev_and_hi, 'v0.4', 1, 'LATENT_BITS',
                     'bit=21 debug_bridge VOLATILE_DEV_STRIPPED',
                     'bit=30 card_write VOLATILE_DEV_STRIPPED',
-                    'bit=32 dehaze', 'bit=33 noiseflt', 'bit=34 burst_c40')
+                    'bit=32 dehaze', 'bit=33 noiseflt', 'bit=34 burst_c40',
+                    'bit=35 raw_precapture', 'bit=36 nraw_opengate', 'bit=37 item51.nlog_nr')
 
         v3_as_v4 = signed(struct.pack('<8sIII', b'FXGT3', 0, 1 << 21, 0))
         self.expect(v3_as_v4, 'v0.4', 1, 'LEGACY_FXGT3_DECODED_AS_V4',

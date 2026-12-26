@@ -312,14 +312,14 @@ python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
   异步邮箱与零拷贝批量 FD 桥；业务协议在 `debug_bridge.wlm` 中。宿主 CLI 已对齐
   `READ_MEMORY`/`LOGS` 的 `arg0` 字段、`CONFIG_*` 16 B 记录、`REMOTE_KEY`、
   `UI_TAP/GOTO/STATE` 输出格式以及批量写请求帧，日志游标为 uint32。旧 v2 端点明确返回参数错误时，仅读内存和日志按旧字段重试一次。
-- 配套插件 0.3.3 默认关闭，仅允许查询状态。需同时使用含 `FS_INSTALL` 和模块查询扩展的 Port。旧版 0.3.2 仅返回模块总数时，宿主报告不支持明细。版本号和宿主命令列表无法证明设备支持所有扩展。
+- 配套插件 0.3.3 使用短文件名 `dbgbrdg.wlm`，默认关闭，仅允许查询状态。需同时使用含 `FS_INSTALL` 和模块查询扩展的 Port。旧版 0.3.2 仅返回模块总数时，宿主报告不支持明细。版本号和宿主命令列表无法证明设备支持所有扩展。
 - `MODULES` 和 `PLUGIN_RESULTS` 每页至多 8 项。启动结果取自当前阶段和锁存的错误，未采集的耗时、资源和 UI 计数以 `UINT32_MAX` 表示，宿主显示 `null`。`REMOTE_TEST` 全量模式按 `arg1` 游标每页至多 24 项，宿主核对每项和本页统计。`pipeline` 默认验证 `af_overlay`，只切换已有绑定的内存开关并恢复原状态。其他模块拒绝切换。触控注入缺少已验证入口时保持关闭。
 - 上传必须带 SHA-256。覆盖或删除会先校验原件，保存 `BACKUP/XXXXXXXX.TXT` 中的目标名和摘要，再把原件移至同序号的 `.BAK`。回滚消费最新同名备份，有当前版本时先备份。旧版无摘要的备份可以列出，不能据此回滚。第二次改名失败时尝试恢复原件，双重失败报 `rollback_failed`。多次改名无法保证断电原子性。部署恢复前核对当前文件的大小和 SHA-256，拒绝删除或替换已经变化的文件。
 - `diag-read` 默认只读。显式 `--dump` 在写入门控通过后生成当次 `DIAG.TXT`，完整读回核对长度和 CRC32。带备份清标记遇到已有备份或改名失败时拒绝操作。
 - `v0.4.0-alpha.3` 的 `GATE.CFG` 为 24 B `FXGT4`（`<8sIII`），且支持 `B:` 或 `A:`
   活动启动盘；`tools/check_gate_cfg.py --source v0.4` 与 `tools/boot-diag-decode.py`
   已覆盖该格式。机身内部 `z63.gate` v1 IPC 目录扩展到 `35`（`safe_format=32`、
-  `dehaze=33`、`noiseflt=34`、`burst_c40=35`），部分旧版 `FDBG v2` 端点的 `gate_get` 仅支持到 `1..31`（带 32..35 的新目录项会返回参数错误），`gate_set` 硬性限制为 `1..23` 或 `master`；宿主 CLI 已按最新目录接受 `1..35`。
+  `dehaze=33`、`noiseflt=34`、`burst_c40=35`），部分旧版 `FDBG v2` 端点的 `gate_get` 仅支持到 `1..31`（带 32..35 的新目录项会返回参数错误），`gate_set` 硬性限制为 `1..23` 或 `master`；alpha.4 最新目录新增 36（raw_precapture）、37（nraw_opengate）和 38（item51.nlog_nr），对应掩码位 35–37。宿主查询接受 1–38，写入范围仍限 1–23 或 master。
 - 卡目录在 `v0.4.0-alpha.3` 中新增 `FENESTRA/PLUGINS/`（插件 `.wlm`）与
   `FENESTRA/SHUTTER_SOUND/`（快门音 WAV，默认 `HAJIMI.WAV`），`tools/fenestra_deploy.py`
   与 `host/fenestra_devtools.py read-all` 均按子树递归处理。
