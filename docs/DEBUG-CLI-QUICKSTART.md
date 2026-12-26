@@ -1,6 +1,6 @@
 # Z6III C2.01 真机调试 CLI 速查（B · workerfix / bootdiag）
 
-**alpha.4 调试桥** 配套使用提供 op 10 的 Z6III C2.01 Port 和 `debug_bridge.wlm` 0.3.2。先从机身菜单启用 USB 调试。关闭时只允许查询 `status`。当前 Port 只返回模块总数，无法据此判断每个插件的运行状态。以下旧包的模块清单、固定菜单行数和写前备份说明不适用于 alpha.4。
+**alpha.4 调试桥** 需要带模块查询和受控替换接口的 Z6III C2.01 Port，配合 `debug_bridge.wlm` 0.3.3。默认只允许 `status`。机身菜单启用后，可读 `modules`、`plugin-results` 和 `run-test --target all`。只有 `af_overlay` 支持运行时切换。`diag-read` 默认只读，显式 `--dump` 才写入诊断。覆盖和删除会备份原件，回滚只接受可校验的备份。旧版的固定菜单行数和插件清单不适用于这套组合。
 
 **先认包。** 本仓库 `FDBG v2` 命令面向带 `op 10`（`z63.debug.bridge`）的旧版 Port（例如 `v0.3` / workerfix / bootdiag）；`M6GA-Fenestra` `v0.4.0-alpha.3`（`99d60bb3`）当前只暴露核心 `FXP2` 能力（`STATUS`/`ECHO`/`IDENTITY`/`RTOS_MONITOR`/`LINUX_BRIDGE`），连接该版本时请用 `host/ptp_client.py hello|identity|status` 或 `host/fenestra_devtools.py read-all --no-fenestra`。B 版是 `fenestra-c201-menuonly-fdbg-v2-workerfix`：`P_236BBD.BIN` 148,752 B，SHA-256 `53efdcf81fbfc5753e6f92c9f4a68e5f1a112a66306a1e0483d700e5f61ab35a`；bootdiag 版是 `fenestra-c201-menuonly-fdbg-v2-bootdiag`：`P_236BBD.BIN` 148,752 B，SHA-256 `a47ee8ec10998f511e6ad46b6301e2a9d3021fea48f666c02ed2080e2f338e19`。两版的 `debug_bridge.wlm` 均为 `92248096b986db097ac3fa237407b5ee9bf10094ae8cd733fe14d1f0c8b9b8a1`，`BOOT.BIN` 均为 `ecbb80263149f634dbf0208bfc44d7164d825737828386fabc68f0e4190f3541`；包仍是 `runtime_verified=false`。首轮只跑只读命令；`gate-set`、`diag-read --dump`、`flag-clear`、`card-put`、`ui-goto` 必须另有明确批准。不要写固件、Flash/NVM，不要清异常标记。
 

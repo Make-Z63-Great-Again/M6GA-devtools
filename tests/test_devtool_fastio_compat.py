@@ -371,6 +371,20 @@ class DevtoolFastIoCompatTests(unittest.TestCase):
                 self.bridge.modules()
             self.assertEqual(caught.exception.status, 3)
 
+    def test_reject_unverified_mutation_receipts(self):
+        with mock.patch.object(self.bridge, "_request") as request:
+            request.return_value = (struct.pack("<4I", 1, 0, 1, 0), 0)
+            with self.assertRaisesRegex(ValueError, "delete confirmation"):
+                self.bridge.card_delete("TEST.BIN")
+            request.return_value = (bytes(56), 0)
+            with self.assertRaisesRegex(ValueError, "rollback confirmation"):
+                self.bridge.card_rollback("TEST.BIN")
+        with mock.patch.object(self.bridge, "diag_dump", return_value={"total_bytes": 1, "crc32": "0"}):
+            with self.assertRaisesRegex(ValueError, "differs from dump"):
+                self.bridge.diag_read(dump=True)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.bridge.card_write("TEST.BIN", b"test", check_mode=cli.FS_CHECK_CRC32)
+
     def test_diag_crc_and_ui_acknowledgements(self):
         self.server.diag_text = b"diagnostic" * 140
         self.bridge.max_chunk_target = 512

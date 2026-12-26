@@ -462,7 +462,8 @@ class DebugBridgeClient:
                 "registers", "read-memory", "modules", "logs", "menu", "trigger",
                 "remote-key", "debug-config", "debug-probe",
                 "card-list", "card-stat", "card-read", "card-write",
-                "card-backups", "card-audit",
+                "card-backups", "card-audit", "card-delete", "card-rollback",
+                "remote-test", "plugin-results", "remote-toggle", "diag-read", "diag-dump",
             ],
             "enabled": bool(values[3]),
             "attached": bool(values[4]),
@@ -512,7 +513,7 @@ class DebugBridgeClient:
             page_total, count = struct.unpack_from("<II", data, 0)
             if total is None:
                 total = page_total
-            if total != page_total or count > page_size or len(data) != 8 + count * 64:
+            if total != page_total or count > page_size or cursor + count > total or len(data) != 8 + count * 64:
                 raise ValueError("module page geometry differs")
             if not count and cursor < total:
                 if not cursor:
@@ -526,12 +527,12 @@ class DebugBridgeClient:
                 entries.append({
                     "index": cursor + index,
                     "file": name,
-                    "sha256": digest,
-                    "phase": phase,
+                    "sha256": None if digest == "0" * 64 else digest,
+                    "phase": None if phase == 0xFFFFFFFF else phase,
                     "phase_name": PHASE_NAMES[phase] if phase < len(PHASE_NAMES) else "unknown",
                     "entered": bool(entered),
-                    "ui_puts": ui_puts,
-                    "bytes": size,
+                    "ui_puts": None if ui_puts == 0xFFFFFFFF else ui_puts,
+                    "bytes": None if size == 0xFFFFFFFF else size,
                 })
             cursor += count
             if not count or cursor >= total:
@@ -552,7 +553,8 @@ class DebugBridgeClient:
             page_total, count = struct.unpack_from("<II", data, 0)
             if total is None:
                 total = page_total
-            if total != page_total or count > page_size or len(data) != 8 + count * 48:
+            if (total != page_total or count > page_size or cursor + count > total or
+                    (not count and cursor < total) or len(data) != 8 + count * 48):
                 raise ValueError("plugin result page geometry differs")
             for index in range(count):
                 record = data[8 + index * 48:8 + (index + 1) * 48]
@@ -564,16 +566,16 @@ class DebugBridgeClient:
                     "file": name,
                     "stage": stage,
                     "stage_name": PLUGIN_STAGE_NAMES[stage] if stage < len(PLUGIN_STAGE_NAMES) else "unknown",
-                    "result": result,
+                    "result": None if result == 0xFFFFFFFF else result,
                     "result_name": FX_RESULT_NAMES[result] if result < len(FX_RESULT_NAMES) else "unknown",
-                    "phase": phase,
+                    "phase": None if phase == 0xFFFFFFFF else phase,
                     "phase_name": PHASE_NAMES[phase] if phase < len(PHASE_NAMES) else "unknown",
-                    "elapsed_ms": elapsed_ms,
-                    "fail_kind": fail_kind,
+                    "elapsed_ms": None if elapsed_ms == 0xFFFFFFFF else elapsed_ms,
+                    "fail_kind": None if fail_kind == 0xFFFFFFFF else fail_kind,
                     "fail_kind_name": PLUGIN_FAIL_NAMES[fail_kind] if fail_kind < len(PLUGIN_FAIL_NAMES) else "unknown",
-                    "requested": requested,
-                    "native": native,
-                    "created": created,
+                    "requested": None if requested == 0xFFFFFFFF else requested,
+                    "native": None if native == 0xFFFFFFFF else native,
+                    "created": None if created == 0xFFFFFFFF else created,
                 })
             cursor += count
             if not count or cursor >= total:
@@ -754,11 +756,12 @@ class DebugBridgeClient:
                 raise TimeoutError(f"trigger {sequence} not acknowledged; issue state remains queryable")
             time.sleep(0.02)
 
-    def resolve_module(self, target):
+    def resolve_module(self, target, listing=None):
         text = str(target).strip()
         if not text:
             raise ValueError("module target is required")
-        listing = self.modules()
+        if listing is None:
+            listing = self.modules()
         wanted = _canonical_wlm_name(text)
         matches = [
             entry for entry in listing["modules"]
@@ -814,41 +817,48 @@ class DebugBridgeClient:
             selected = TEST_ALL
             expected = [entry["index"] for entry in listing["modules"]]
         else:
-            entry = self.resolve_module(target)
+            entry = self.resolve_module(target, listing)
             selected = entry["index"]
             expected = [selected]
-        data, _ = self._request(REMOTE_TEST, arg0=selected)
-        if len(data) < 16:
-            raise ValueError("short remote-test header")
-        total, passed, failed, kind = struct.unpack_from("<4I", data, 0)
-        if kind != 1 or total != len(expected) or total > TEST_PAGE or \
-                len(data) != 16 + total * 24 or passed + failed != total:
-            raise ValueError("remote-test geometry differs")
         by_index = {entry["index"]: entry["file"] for entry in listing["modules"]}
         checks = []
-        for at in range(total):
-            record = data[16 + at * 24:16 + (at + 1) * 24]
-            index, result, phase, entered, runtime_enabled, reserved = struct.unpack("<6I", record)
-            if index != expected[at] or reserved:
-                raise ValueError("remote-test record identity differs")
-            checks.append({
-                "index": index,
-                "module": by_index.get(index, "unknown"),
-                "pass": result == 0,
-                "result": result,
-                "result_name": STATUS_NAMES.get(result, f"unknown_{result}"),
-                "phase": phase,
-                "phase_name": PHASE_NAMES[phase] if phase < len(PHASE_NAMES) else "unknown",
-                "entered": bool(entered),
-                "runtime_enabled": bool(runtime_enabled),
-            })
+        passed = 0
+        total = len(expected)
+        for cursor in range(0, max(1, total), TEST_PAGE):
+            data, _ = self._request(REMOTE_TEST, arg0=selected, arg1=cursor)
+            if len(data) < 16:
+                raise ValueError("short remote-test header")
+            count, ok, bad, kind = struct.unpack_from("<4I", data)
+            if (kind != 1 or count != min(TEST_PAGE, total - cursor) or
+                    len(data) != 16 + count * 24 or ok + bad != count):
+                raise ValueError("remote-test geometry differs")
+            for at in range(count):
+                index, result, phase, entered, runtime_enabled, reserved = struct.unpack_from(
+                    "<6I", data, 16 + at * 24)
+                if index != expected[cursor + at] or reserved or entered > 1 or runtime_enabled > 1:
+                    raise ValueError("remote-test record identity differs")
+                checks.append({
+                    "index": index,
+                    "module": by_index[index],
+                    "pass": result == 0,
+                    "result": result,
+                    "result_name": STATUS_NAMES.get(result, f"unknown_{result}"),
+                    "phase": phase,
+                    "phase_name": PHASE_NAMES[phase] if phase < len(PHASE_NAMES) else "unknown",
+                    "entered": bool(entered),
+                    "runtime_enabled": bool(runtime_enabled),
+                })
+            if sum(row["pass"] for row in checks[cursor:]) != ok:
+                raise ValueError("remote-test summary differs from records")
+            passed += ok
+        failed = total - passed
         return {
             "target": "all" if selected == TEST_ALL else str(target),
             "kind": "module_health_smoke",
             "total": total,
             "passed": passed,
             "failed": failed,
-            "all_passed": failed == 0,
+            "all_passed": total > 0 and failed == 0,
             "checks": checks,
         }
 
@@ -937,8 +947,8 @@ class DebugBridgeClient:
         if len(data) != 16:
             raise ValueError("debug diag dump reply length differs")
         total, crc, dumped, reserved = struct.unpack("<4I", data)
-        if reserved:
-            raise ValueError("debug diag dump reserved non-zero")
+        if reserved or dumped != 1 or not total:
+            raise ValueError("invalid debug diag dump confirmation")
         return {"total_bytes": total, "crc32": f"0x{crc:08x}", "dumped": bool(dumped)}
 
     def diag_read(self, dump=False, max_bytes=None):
@@ -957,7 +967,8 @@ class DebugBridgeClient:
                 raise ValueError("short diag read reply")
             r_off, r_len, r_total, r_crc = struct.unpack_from("<4I", data)
             chunk = data[16:]
-            if r_off != offset or r_len != len(chunk) or r_len > want:
+            if (r_off != offset or r_len != len(chunk) or r_len > want or offset + r_len > r_total or
+                    (not r_len and offset < r_total) or (total is not None and r_total != total)):
                 raise ValueError("diag read chunk bounds differ")
             if (zlib.crc32(chunk) & 0xFFFFFFFF) != r_crc:
                 raise ValueError("diag read chunk crc32 mismatch")
@@ -967,6 +978,9 @@ class DebugBridgeClient:
             offset += r_len
             if r_len == 0 or offset >= r_total:
                 break
+        if dump_info and total is not None and (total != dump_info["total_bytes"] or
+                (offset == total and f"0x{crc:08x}" != dump_info["crc32"])):
+            raise ValueError("diag read differs from dump")
         return {
             "dumped": dump_info,
             "total_bytes": total if total is not None else len(out),
@@ -1059,8 +1073,8 @@ class DebugBridgeClient:
             page_total, count = struct.unpack_from("<II", data, 0)
             if total is None:
                 total = page_total
-            if (page_total != total or count > FS_LIST_PAGE or
-                    len(data) != 8 + count * 64):
+            if (page_total != total or count > FS_LIST_PAGE or cursor + count > total or
+                    (not count and cursor < total) or len(data) != 8 + count * 64):
                 raise ValueError("fs list page geometry differs")
             for index in range(count):
                 record = data[8 + index * 64:8 + (index + 1) * 64]
@@ -1091,7 +1105,8 @@ class DebugBridgeClient:
             page_total, count = struct.unpack_from("<II", data, 0)
             if total is None:
                 total = page_total
-            if page_total != total or count > FS_LIST_PAGE or len(data) != 8 + count * 64:
+            if (page_total != total or count > FS_LIST_PAGE or cursor + count > total or
+                    (not count and cursor < total) or len(data) != 8 + count * 64):
                 raise ValueError("fs backups page geometry differs")
             for index in range(count):
                 record = data[8 + index * 64:8 + (index + 1) * 64]
@@ -1115,8 +1130,8 @@ class DebugBridgeClient:
         if len(data) != 16:
             raise ValueError("debug fs delete reply length differs")
         existed, backed_up, removed, reserved = struct.unpack("<4I", data)
-        if reserved:
-            raise ValueError("debug fs delete reserved non-zero")
+        if reserved or (existed, backed_up, removed) not in ((0, 0, 0), (1, 1, 1)):
+            raise ValueError("debug fs delete confirmation differs")
         return {
             "name": name,
             "existed": bool(existed),
@@ -1130,8 +1145,8 @@ class DebugBridgeClient:
         if len(data) != 56:
             raise ValueError("debug fs rollback reply length differs")
         size, exists, flags, crc, reserved = struct.unpack_from("<QIIII", data)
-        if reserved:
-            raise ValueError("debug fs rollback reserved non-zero")
+        if reserved or exists != 1:
+            raise ValueError("debug fs rollback confirmation differs")
         return {
             "name": name,
             "exists": bool(exists),
@@ -1180,6 +1195,8 @@ class DebugBridgeClient:
 
     def card_write(self, name, payload, *, check_mode=FS_CHECK_CRC32 | FS_CHECK_SHA256):
         raw_name = validate_card_name(name)
+        if check_mode not in (FS_CHECK_SHA256, FS_CHECK_CRC32 | FS_CHECK_SHA256):
+            raise ValueError("card upload requires SHA-256")
         payload = bytes(payload)
         self._ensure_fs_chunk(len(payload))
         expected_crc = zlib.crc32(payload) & 0xFFFFFFFF
@@ -1243,7 +1260,7 @@ class DebugBridgeClient:
         if len(data) != 20:
             raise ValueError("debug ui tap reply length differs")
         rx, ry, act, injected, preimage_ok = struct.unpack("<5I", data)
-        if (rx, ry, act) != (norm_x, norm_y, UI_ACTIONS[action]):
+        if (rx, ry, act, injected, preimage_ok) != (norm_x, norm_y, UI_ACTIONS[action], 1, 1):
             raise ValueError("debug ui tap acknowledgement differs")
         return {
             "norm_x": rx, "norm_y": ry, "action": action,
@@ -1307,7 +1324,7 @@ class DebugBridgeClient:
             "readback_verified": True,
         }
 
-    def pipeline(self, keys=("menu", "right", "ok", "back"), module="cfgmenu",
+    def pipeline(self, keys=("menu", "right", "ok", "back"), module="af_overlay",
                  key_delay=0.2, probe_pattern=None):
         keys = tuple(str(code).strip().lower() for code in keys)
         if not keys or any(code not in KEY_CODES for code in keys):
@@ -1371,16 +1388,18 @@ class DebugBridgeClient:
             initial_check = self.run_test(entry["file"])["checks"][0]
             initially_enabled = bool(initial_check["runtime_enabled"])
             toggles = []
-            for desired in ("off", "on"):
-                acknowledgement = self.toggle(entry["file"], desired)
-                toggles.append(acknowledgement)
-                if acknowledgement["enabled"] != (desired == "on"):
-                    raise RuntimeError(f"module {entry['file']} toggle readback differs")
+            try:
+                for desired in ("off", "on"):
+                    toggles.append(self.toggle(entry["file"], desired))
+            except DebugBridgeError:
+                if toggles:
+                    self.toggle(entry["file"], initially_enabled)
+                raise
+            except Exception:
+                self.toggle(entry["file"], initially_enabled)
+                raise
             if not initially_enabled:
-                restored = self.toggle(entry["file"], "off")
-                toggles.append(restored)
-                if restored["enabled"]:
-                    raise RuntimeError(f"module {entry['file']} did not restore paused state")
+                toggles.append(self.toggle(entry["file"], "off"))
             return {
                 "module": entry["file"],
                 "initial_enabled": initially_enabled,
@@ -2738,7 +2757,7 @@ def main(argv=None):
                 result = bridge.smoke_snapshot()
             else:
                 result = bridge.pipeline(
-                    pipeline_keys, args.module or "cfgmenu", args.key_delay)
+                    pipeline_keys, args.module or "af_overlay", args.key_delay)
             summary = {
                 "command": args.command,
                 "ok": bool(result.get("ok", True)) if args.command in ("pipeline", "smoke") else True,

@@ -516,16 +516,26 @@ def _auto_rollback(bridge, deployed):
     rolled = []
     for item in reversed(deployed):
         name = item["name"]
+        action = "rollback" if item.get("existed_before") else "delete"
         try:
-            if item.get("existed_before"):
-                result = bridge.card_rollback(name)
-                rolled.append({"name": name, "action": "rollback", "result": result})
-            else:
-                result = bridge.card_delete(name)
-                rolled.append({"name": name, "action": "delete", "result": result})
+            current = bridge.card_stat(name)
+            if (not current["exists"] or current["size"] != item["bytes"] or
+                    current["sha256"].lower() != item["sha256"]):
+                raise RuntimeError("deployed file changed, refusing automatic recovery")
+            result = bridge.card_rollback(name) if action == "rollback" else bridge.card_delete(name)
+            restored = bridge.card_stat(name)
+            if (restored["exists"] != item["existed_before"] or (restored["exists"] and
+                    (restored["size"] != item["size_before"] or
+                     restored["sha256"].lower() != item["sha256_before"].lower()))):
+                raise RuntimeError("recovery readback differs from original")
+            rolled.append({"name": name, "action": action, "result": result})
         except Exception as exc:
-            rolled.append({"name": name, "action": "rollback", "error": str(exc)})
+            rolled.append({"name": name, "action": action, "error": str(exc)})
     return rolled
+
+
+def _recovery_phase(rows):
+    return "rollback_failed" if any("error" in row for row in rows) else "rolled_back"
 
 
 def _deploy_upload(bridge, items, state_path):
@@ -549,16 +559,12 @@ def _deploy_upload(bridge, items, state_path):
         "status_before": status,
         "timestamp": int(time.time()),
     }
-    deployed = []
+    deployed = state["items"]
     try:
         for name, _local, payload in items:
             before = bridge.card_stat(name)
             written = bridge.card_write(name, payload)
             expected = hashlib.sha256(payload).hexdigest()
-            after = bridge.card_stat(name)
-            if (not after["exists"] or after["size"] != len(payload) or
-                    after["sha256"].lower() != expected):
-                raise RuntimeError(f"readback mismatch after deploying {name}")
             record = {
                 "name": name,
                 "bytes": len(payload),
@@ -567,13 +573,16 @@ def _deploy_upload(bridge, items, state_path):
                 "sha256_before": before["sha256"] if before["exists"] else None,
                 "size_before": before["size"] if before["exists"] else 0,
                 "written": written,
-                "after": after,
             }
             deployed.append(record)
-            state["items"].append(record)
+            after = bridge.card_stat(name)
+            record["after"] = after
+            if (not after["exists"] or after["size"] != len(payload) or
+                    after["sha256"].lower() != expected):
+                raise RuntimeError(f"readback mismatch after deploying {name}")
     except Exception as exc:
         rollback = _auto_rollback(bridge, deployed)
-        state.update({"ok": False, "phase": "rolled_back",
+        state.update({"ok": False, "phase": _recovery_phase(rollback),
                       "error": str(exc), "rollback": rollback})
         _write_json(state_path, state)
         return state
@@ -608,7 +617,7 @@ def _conclude_state(bridge, state):
         state["post_restart"] = checked
         return state
     rollback = _auto_rollback(bridge, state["items"])
-    state.update({"ok": False, "phase": "rolled_back",
+    state.update({"ok": False, "phase": _recovery_phase(rollback),
                   "rollback": rollback, "post_restart": checked})
     return state
 
@@ -661,9 +670,10 @@ def command_rollback_state(args):
         with open_session(args) as (transport, client, bridge, hello):
             _require_write(_status_document(bridge))
             result = _auto_rollback(bridge, state.get("items", []))
-            state.update({"ok": True, "phase": "rolled_back", "rollback": result})
+            phase = _recovery_phase(result)
+            state.update({"ok": phase == "rolled_back", "phase": phase, "rollback": result})
         _write_json(args.state, state)
-        return {"ok": True, "command": "rollback-state", "state": state}
+        return {"ok": state["ok"], "command": "rollback-state", "state": state}
     return command_rollback(args)
 
 

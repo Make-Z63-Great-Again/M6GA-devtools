@@ -121,7 +121,7 @@ Flash）；`r5e` 及整合版需先在相机菜单显式开启 **「开发者模
 .\scripts\z63_debug_cli.ps1 probe-write --offset 0 --hex aabbccdd --json
 .\scripts\z63_debug_cli.ps1 probe-read --offset 0 --length 4 --json
 .\scripts\z63_debug_cli.ps1 pipeline --keys menu,right,ok,back `
-  --module cfgmenu --key-delay 0.2 --report build\pipeline.json --json
+  --module af_overlay --key-delay 0.2 --report build\pipeline.json --json
 .\scripts\z63_debug_cli.ps1 watch --interval 1 --cycles 5 `
   --color auto --jsonl build\watch.jsonl
 .\scripts\z63_debug_cli.ps1 tail-log --after 0 --interval 0.5 `
@@ -312,7 +312,10 @@ python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
   异步邮箱与零拷贝批量 FD 桥；业务协议在 `debug_bridge.wlm` 中。宿主 CLI 已对齐
   `READ_MEMORY`/`LOGS` 的 `arg0` 字段、`CONFIG_*` 16 B 记录、`REMOTE_KEY`、
   `UI_TAP/GOTO/STATE` 输出格式以及批量写请求帧，日志游标为 uint32。旧 v2 端点明确返回参数错误时，仅读内存和日志按旧字段重试一次。
-- 配套插件 0.3.2 默认关闭，仅允许查询状态。启用后 `modules` 在只有总数而缺少明细时会报错，依赖明细的 `smoke`、`watch` 和仪表盘也受影响。远程切换、模块健康检查、启动结果、删除和回滚尚未实现。该版本拒绝占位式 DIAG_DUMP，诊断只读取已有文件。上传没有自动备份，不能依赖回滚恢复。带备份清标记遇到已有备份或改名失败时会拒绝操作。
+- 配套插件 0.3.3 默认关闭，仅允许查询状态。需同时使用含 `FS_INSTALL` 和模块查询扩展的 Port。旧版 0.3.2 仅返回模块总数时，宿主报告不支持明细。版本号和宿主命令列表无法证明设备支持所有扩展。
+- `MODULES` 和 `PLUGIN_RESULTS` 每页至多 8 项。启动结果取自当前阶段和锁存的错误，未采集的耗时、资源和 UI 计数以 `UINT32_MAX` 表示，宿主显示 `null`。`REMOTE_TEST` 全量模式按 `arg1` 游标每页至多 24 项，宿主核对每项和本页统计。`pipeline` 默认验证 `af_overlay`，只切换已有绑定的内存开关并恢复原状态。其他模块拒绝切换。触控注入缺少已验证入口时保持关闭。
+- 上传必须带 SHA-256。覆盖或删除会先校验原件，保存 `BACKUP/XXXXXXXX.TXT` 中的目标名和摘要，再把原件移至同序号的 `.BAK`。回滚消费最新同名备份，有当前版本时先备份。旧版无摘要的备份可以列出，不能据此回滚。第二次改名失败时尝试恢复原件，双重失败报 `rollback_failed`。多次改名无法保证断电原子性。部署恢复前核对当前文件的大小和 SHA-256，拒绝删除或替换已经变化的文件。
+- `diag-read` 默认只读。显式 `--dump` 在写入门控通过后生成当次 `DIAG.TXT`，完整读回核对长度和 CRC32。带备份清标记遇到已有备份或改名失败时拒绝操作。
 - `v0.4.0-alpha.3` 的 `GATE.CFG` 为 24 B `FXGT4`（`<8sIII`），且支持 `B:` 或 `A:`
   活动启动盘；`tools/check_gate_cfg.py --source v0.4` 与 `tools/boot-diag-decode.py`
   已覆盖该格式。机身内部 `z63.gate` v1 IPC 目录扩展到 `35`（`safe_format=32`、

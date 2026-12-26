@@ -595,6 +595,28 @@ class DevtoolsCliTests(unittest.TestCase):
             self.assertEqual(bridge.files["debug_bridge.wlm"], b"v2-module")
             self.assertNotIn("new.TXT", bridge.files)
 
+    def test_deploy_recovers_current_item_only_if_still_owned(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as tmp:
+                bridge = FakeBridge()
+                stat = bridge.card_stat
+                calls = 0
+
+                def readback(name):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 3:  # before, write receipt, independent readback
+                        if changed:
+                            bridge.files[name] = b"replacement"
+                        raise IOError("readback unavailable")
+                    return stat(name)
+
+                bridge.card_stat = readback
+                state = devtools._deploy_upload(bridge, [("ONE.TXT", None, b"one")], Path(tmp) / "state.json")
+                self.assertFalse(state["ok"])
+                self.assertEqual(state["phase"], "rollback_failed" if changed else "rolled_back")
+                self.assertEqual(bridge.files.get("ONE.TXT"), b"replacement" if changed else None)
+
     def test_deploy_upload_failure_auto_rolls_back_and_rollback_state(self):
         bridge = FakeBridge()
         session = FakeSession(bridge)

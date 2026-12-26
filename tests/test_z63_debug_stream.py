@@ -156,10 +156,10 @@ class BridgeServer:
             data = struct.pack("<6I", arg0, arg1, 1, 1, 1, 0)
             return self._reply(operation, request_id, 0, data)
         if operation == cli.REMOTE_TEST:
-            if address or arg1:
+            if address or (arg1 and arg0 != cli.TEST_ALL):
                 return self._reply(operation, request_id, 1)
             if arg0 == cli.TEST_ALL:
-                indices = list(range(len(self.modules)))
+                indices = list(range(len(self.modules)))[arg1:arg1 + cli.TEST_PAGE]
             elif arg0 < len(self.modules):
                 indices = [arg0]
             else:
@@ -271,6 +271,41 @@ class DebugStreamTests(unittest.TestCase):
         self.client = Client(self.transport)
         self.bridge = cli.DebugBridgeClient(self.client)
         self.bridge.hello()
+
+    def test_health_checks_every_page_and_validates_counts(self):
+        self.server.modules *= 3
+        self.server.enabled_modules *= 3
+        self.server.failing_modules = {26}
+        report = self.bridge.run_test()
+        self.assertEqual((report["total"], report["passed"], report["failed"]), (27, 26, 1))
+        self.assertFalse(report["checks"][26]["pass"])
+        with mock.patch.object(self.bridge, "modules", return_value={"modules": [{"index": 0, "file": "a"}]}):
+            bad = struct.pack("<10I", 1, 1, 0, 1, 0, 8, 4, 0, 0, 0)
+            with mock.patch.object(self.bridge, "_request", return_value=(bad, 0)):
+                with self.assertRaisesRegex(ValueError, "summary"):
+                    self.bridge.run_test()
+
+    def test_plugin_results_reject_stalled_pages_and_decode_unknown_values(self):
+        page = struct.pack("<II16s8I", 1, 1, b"mod0", 3, 0, 1, *([0xFFFFFFFF] * 5))
+        with mock.patch.object(self.bridge, "_request", return_value=(page, 0)):
+            self.assertIsNone(self.bridge.plugin_results()["plugins"][0]["elapsed_ms"])
+        with mock.patch.object(self.bridge, "_request", return_value=(struct.pack("<II", 1, 0), 0)):
+            with self.assertRaisesRegex(ValueError, "geometry"):
+                self.bridge.plugin_results()
+
+    def test_default_pipeline_restores_overlay_on_interrupted_toggle(self):
+        self.server.modules[0]["name"] = b"af_overlay.wlm"
+        original = self.bridge.toggle
+
+        def interrupt(module, state):
+            if state == "on":
+                raise IOError("interrupted")
+            return original(module, state)
+
+        with mock.patch.object(self.bridge, "toggle", side_effect=interrupt):
+            report = self.bridge.pipeline(key_delay=0)
+        self.assertFalse(report["ok"])
+        self.assertEqual(self.server.enabled_modules[0], 1)
 
     def test_pipeline_roundtrip_and_restore_gate_cfg_probe_and_module(self):
         self.server.failing_modules = set()
