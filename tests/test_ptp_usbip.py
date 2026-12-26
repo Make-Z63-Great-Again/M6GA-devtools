@@ -14,7 +14,49 @@ class UsbIpStartupTest(unittest.TestCase):
         self.cam = UsbIpPtp('fixture', wait_for_boot=True)
         self.cam.ep_in, self.cam.ep_out = 1, 2
         self.cam.sock = Mock()
+        self.cam.sock.gettimeout.return_value = 5.0
         self.cam.sock.recv.side_effect = lambda _: struct.pack('>II40x', 3, self.cam.seq)
+
+    @patch('ptp_usbip.time.monotonic')
+    def test_empty_urbs_do_not_restart_the_timeout(self, clock):
+        clock.return_value = 0
+
+        def empty(*args, **kwargs):
+            clock.return_value += 1
+            self.assertLessEqual(clock.return_value, 5)
+            return 0, b''
+
+        self.cam._submit = Mock(side_effect=empty)
+        with self.assertRaises(TimeoutError):
+            self.cam._bulk_in(1, 512)
+
+    @patch('ptp_usbip.time.monotonic', side_effect=[0, 1, 5])
+    def test_fragmented_header_has_one_deadline(self, clock):
+        self.cam.sock.recv.side_effect = [b'a', b'b']
+        with self.assertRaises(TimeoutError):
+            self.cam._recvn(self.cam.sock, 2)
+        self.cam.sock.recv.assert_called_once_with(2)
+        self.cam.sock.settimeout.assert_called_with(5.0)
+
+    def test_response_has_at_most_five_parameters(self):
+        self.cam._bulk_in = Mock(side_effect=[struct.pack('<IHHI', 36, 3, 0x2001, 1)])
+        with self.assertRaises(ValueError):
+            self.cam._transaction(0x1002, (1,))
+        self.assertTrue(self.cam.tainted)
+        self.cam._bulk_in.assert_called_once()
+
+    def test_wrong_usbip_sequence_fails_before_reading_body(self):
+        self.cam.sock.recv.side_effect = [struct.pack('>II16xI20x', 3, 2, 8)]
+        with self.assertRaises(OSError):
+            self.cam._transaction(0x1002, (1,))
+        self.cam.sock.recv.assert_called_once_with(48)
+        self.assertTrue(self.cam.tainted)
+
+    def test_split_and_coalesced_ptp_packets(self):
+        packet = (struct.pack('<IHHI', 15, 2, 0x1004, 1) + b'abc' +
+                  struct.pack('<IHHI', 12, 3, 0x2001, 1))
+        self.cam._bulk_in = Mock(side_effect=[packet[:5], packet[5:]])
+        self.assertEqual(self.cam.standard(0x1004), b'abc')
 
     @patch('ptp_usbip.select.select')
     def test_first_command_only(self, wait):

@@ -70,13 +70,23 @@ class UsbIpPtp:
         return sock
 
     @staticmethod
-    def _recvn(sock, count):
+    def _recvn(sock, count, deadline=None):
+        timeout = sock.gettimeout()
+        if deadline is None:
+            deadline = time.monotonic() + timeout
         chunks = bytearray()
-        while len(chunks) < count:
-            part = sock.recv(count - len(chunks))
-            if not part:
-                raise IOError("USB/IP server closed connection")
-            chunks.extend(part)
+        try:
+            while len(chunks) < count:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("USB/IP reply timed out")
+                sock.settimeout(remaining)
+                part = sock.recv(count - len(chunks))
+                if not part:
+                    raise IOError("USB/IP server closed connection")
+                chunks.extend(part)
+        finally:
+            sock.settimeout(timeout)
         return bytes(chunks)
 
     def _import_device(self):
@@ -89,7 +99,7 @@ class UsbIpPtp:
         descriptor = self._recvn(self.sock, 312)
         self.vid, self.pid = struct.unpack(">HH", descriptor[300:304])
 
-    def _submit(self, ep, direction, length=0, setup=b"\0" * 8, data=b"", *, boot=False):
+    def _submit(self, ep, direction, length=0, setup=b"\0" * 8, data=b"", *, boot=False, deadline=None):
         if self.sock is None or self.tainted:
             raise RuntimeError("USB/IP transport closed or uncertain")
         self.seq += 1
@@ -102,19 +112,13 @@ class UsbIpPtp:
         # The guest may enumerate before Linux lets the camera arm bulk OUT.
         if boot and not select.select([self.sock], [], [], 180)[0]:
             raise TimeoutError("PTP startup timed out waiting for bulk OUT. Check the guest Linux image.")
-        while True:
-            raw = self._recvn(self.sock, 48)
-            cmd, reply_seq = struct.unpack(">II", raw[:8])
-            status, actual = struct.unpack(">ii", raw[20:28])
-            if cmd == USBIP_RET_SUBMIT and reply_seq == seq:
-                if direction and actual > 0:
-                    if actual > length:
-                        self.tainted = True
-                        raise IOError("USB/IP returned more data than requested")
-                    return status, self._recvn(self.sock, actual)
-                return status, b""
-            if cmd == USBIP_RET_SUBMIT and direction and actual > 0:
-                self._recvn(self.sock, actual)
+        raw = self._recvn(self.sock, 48, deadline)
+        cmd, reply_seq = struct.unpack_from(">II", raw)
+        status, actual = struct.unpack_from(">ii", raw, 20)
+        # This synchronous client has exactly one outstanding request.
+        if cmd != USBIP_RET_SUBMIT or reply_seq != seq or not 0 <= actual <= amount:
+            raise IOError("USB/IP reply identity or length differs")
+        return status, self._recvn(self.sock, actual, deadline) if direction and actual else b""
 
     def _control(self, request_type, request, value, index, data_or_len):
         setup_in = bool(request_type & 0x80)
@@ -134,11 +138,15 @@ class UsbIpPtp:
             raise IOError(f"USB/IP bulk OUT failed: {status}")
 
     def _bulk_in(self, endpoint, length):
-        status, data = self._submit(endpoint, 1, length)
-        if status:
-            self.tainted = True
-            raise IOError(f"USB/IP bulk IN failed: {status}")
-        return data
+        deadline = time.monotonic() + self.timeout_ms / 1000
+        while time.monotonic() < deadline:
+            status, data = self._submit(endpoint, 1, length, deadline=deadline)
+            if status:
+                self.tainted = True
+                raise IOError(f"USB/IP bulk IN failed: {status}")
+            if data:
+                return data
+        raise TimeoutError("PTP bulk IN timed out waiting for data")
 
     def _configure(self):
         device = self._control(0x80, 6, 0x0100, 0, 18)
@@ -198,9 +206,7 @@ class UsbIpPtp:
 
         def fill(need):
             while len(self.buffer) < need:
-                part = self._bulk_in(self.ep_in, self.read_chunk)
-                if part:
-                    self.buffer.extend(part)
+                self.buffer.extend(self._bulk_in(self.ep_in, self.read_chunk))
 
         def container():
             fill(12)
@@ -208,19 +214,15 @@ class UsbIpPtp:
             if kind not in (2, 3) or tx != tid or length < 12:
                 self.tainted = True
                 raise ValueError("PTP container identity differs")
-            if kind == 3 and (length - 12) % 4:
-                self.tainted = True
-                raise ValueError("PTP response parameter alignment differs")
+            if kind == 3 and (length > 32 or (length - 12) % 4):
+                raise ValueError("invalid PTP response parameters")
             if length > maximum + 12 and kind == 2:
                 self.tainted = True
                 raise ValueError("PTP data container exceeds bound")
-            if length > maximum + 32 and kind == 2:
-                self.tainted = True
-                raise ValueError("PTP data container exceeds frame bound")
             fill(length)
-            raw = bytes(self.buffer[:length])
+            body = bytes(memoryview(self.buffer)[12:length])
             del self.buffer[:length]
-            return kind, code, raw[12:]
+            return kind, code, body
 
         data_payload = None
         try:
@@ -238,6 +240,8 @@ class UsbIpPtp:
                         raise ValueError("unexpected PTP data container")
                     data_payload = body
                     continue
+                if self.buffer:
+                    raise ValueError("unsolicited PTP data after response")
                 if code != 0x2001:
                     raise PtpError(code)
                 if maximum and payload is None and data_payload is None:
