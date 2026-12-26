@@ -10,6 +10,9 @@ C2.01 阶段 6、原生菜单、MiSans 与受控 debug bridge 的最新约束。
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Loader/Core/Port/WLM 分层、阶段 6 与前像规则 |
 | [C201-ADDRESS-TABLE.md](C201-ADDRESS-TABLE.md) | C2.01 已核验地址、bit-9 坑位 |
 | [PLUGIN-GUIDE.md](PLUGIN-GUIDE.md) | `.wlm`、原生菜单、MiSans、构建与验证流程 |
+| [DEV-LESSONS-AND-PITFALLS.md](DEV-LESSONS-AND-PITFALLS.md) | 开发经验、高频错误与避坑指南 |
+| [DEV-REQUIREMENTS-AND-GATES.md](DEV-REQUIREMENTS-AND-GATES.md) | 开发要求、安全边界、四级验证与提交前闸门 |
+| [EMULATOR-TESTING-GUIDE.md](EMULATOR-TESTING-GUIDE.md) | 结合 `qemu-z63` 模拟器的测试方法与 10 阶段完整流程 |
 | [debug bridge 指南](../z63-debug-bridge.md) | 受控 USB/PTP 协议、CLI 与 `--json` 样例 |
 | `skills/z63-fenestra-dev/SKILL.md` | 通用开发者 Agent 入口 |
 | `skills/z63-fenestra-native-menu/SKILL.md` | 原生菜单注入与 bit-9 规避 |
