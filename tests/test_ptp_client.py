@@ -208,4 +208,14 @@ class WpdLocalTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.w.operation(13,0x95e2,(1,)*6)
 
 
+class Op6Op7ClientImportTests(unittest.TestCase):
+    def test_op6_op7_modules_import_without_opening_device(self):
+        import debug_terminal
+        import linux_debug
+        import ptp_rtos
+        self.assertTrue(hasattr(ptp_rtos, 'RtosDebug'))
+        self.assertTrue(hasattr(linux_debug, 'LinuxDebug'))
+        self.assertTrue(hasattr(debug_terminal, 'DebugTerminal'))
+
+
 if __name__=='__main__':unittest.main()

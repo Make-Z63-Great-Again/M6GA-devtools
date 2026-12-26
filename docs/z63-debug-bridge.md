@@ -303,9 +303,11 @@ python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
   支持最大 `262144` B 的可选扩展载荷协商与 `64 MiB / 128 MiB` 区域描述符上限
   （`host/ptp_client.py` 已对齐）。
 - 该基线当前**未接线** `FDBG v2` 调试桥后端（`op 10` / `z63.debug.bridge`）。
-  本仓库的 `FDBG v2` 命令保留对旧版 v0.3 Port 的兼容；连接 `v0.4.0-alpha.3` 时，
-  标准 PTP/核心探针可用 `host/ptp_client.py hello|identity|status` 或
-  `host/fenestra_devtools.py read-all --no-fenestra`。
+  本仓库的 `FDBG v2` 命令保留对旧版 v0.3 Port 及 Plan A `camera.debug.control`
+  扩展 Port 分支（`feat/z63-debug-control-20261226` + `M6GA-Plugins` `debug_bridge.wlm`）
+  的兼容；连接未接线 `op 10` 的版本时，核心探针与直控入口可用
+  `host/ptp_client.py hello|identity|status`、`host/ptp_rtos.py`（`op 7`）、
+  `host/linux_debug.py`（`op 6`）或 `host/fenestra_devtools.py read-all --no-fenestra`。
 - `v0.4.0-alpha.3` 的 `GATE.CFG` 为 24 B `FXGT4`（`<8sIII`），且支持 `B:` 或 `A:`
   活动启动盘；`tools/check_gate_cfg.py --source v0.4` 与 `tools/boot-diag-decode.py`
   已覆盖该格式。机身内部 `z63.gate` v1 IPC 目录扩展到 `35`（`safe_format=32`、
