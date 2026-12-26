@@ -76,8 +76,9 @@ def open_session(args, *, require_bridge=True):
         elif require_bridge:
             raise RuntimeError(
                 "endpoint does not advertise FDBG card operations (op 10); "
-                "M6GA-Fenestra v0.4.0-alpha.3 z63-c201 currently exposes core PTP "
-                "ops only (use ptp_client.py hello/identity/status or "
+                "v0.4.0-alpha.3 exposes core PTP ops only and alpha.4 requires "
+                "debug_bridge.wlm loaded and enabled (use "
+                "ptp_client.py hello/identity/status or "
                 "read-all --no-fenestra)"
             )
         yield transport, client, bridge, hello
@@ -412,9 +413,19 @@ def command_doctor(args):
 
 def _diagnose_data(bridge):
     status = bridge.status()
-    diag = bridge.diag_read(dump=True)
+    try:
+        diag = bridge.diag_read(dump=False)
+    except DebugBridgeError as exc:
+        if exc.status != 12:  # No DIAG.TXT on this card.
+            raise
+        diag = {"available": False, "error": str(exc)}
     logs = bridge.logs(after=0, count=8, all_records=True)
-    modules = bridge.modules()
+    try:
+        modules = bridge.modules()
+    except DebugBridgeError as exc:
+        if exc.status != 3:
+            raise
+        modules = {"total": status["modules"]["total"], "available": False, "error": str(exc)}
     audit = {"available": False}
     try:
         audit = bridge.card_audit()
@@ -697,7 +708,7 @@ def build_parser():
     doctor = sub.add_parser("doctor", help="check bridge, gate, permissions and limits")
     doctor.add_argument("--require-write", action="store_true")
 
-    sub.add_parser("diagnose", help="dump DIAG.TXT and read logs/modules/audit")
+    sub.add_parser("diagnose", help="read existing DIAG.TXT, logs, modules and audit without writing")
 
     smoke = sub.add_parser("smoke", help="run module health smoke and card fingerprint check")
     smoke.add_argument("--target", default="all")

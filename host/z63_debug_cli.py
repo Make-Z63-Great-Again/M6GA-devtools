@@ -314,6 +314,11 @@ class DebugBridgeClient:
         return self.negotiate_fs_chunk()
 
     def _exchange(self, version, operation, request_id, arg0, address, arg1, data):
+        if version == PROTOCOL_VERSION_V1:
+            if operation == READ_MEMORY:
+                arg0, arg1 = 0, arg0
+            elif operation == LOGS:
+                arg0, address = 0, arg0
         raw = struct.pack(
             "<4sHHIIQII", b"FDBG", version, operation, request_id,
             arg0, address, arg1, 0,
@@ -390,6 +395,12 @@ class DebugBridgeClient:
             raise ValueError("debug bridge reply identity differs")
         if reserved or not flags & 1 or length > max_reply or len(reply) != HEADER + length:
             raise ValueError("debug bridge reply bounds/flag differs")
+        # Legacy v2 rejects nonzero arg0 for these two read-only commands.
+        if status == 1 and not length and req_version == PROTOCOL_VERSION and arg0:
+            if operation == READ_MEMORY:
+                return self._request(operation, address=address, arg1=arg0)
+            if operation == LOGS:
+                return self._request(operation, address=arg0, arg1=arg1)
         if status:
             raise DebugBridgeError(status, operation)
         return reply[HEADER:], sequence
@@ -449,9 +460,9 @@ class DebugBridgeClient:
             "arbitrary_memory_write_enabled": False,
             "capabilities": [
                 "registers", "read-memory", "modules", "logs", "menu", "trigger",
-                "remote-key", "remote-toggle", "remote-test", "debug-config", "debug-probe",
-                "card-list", "card-stat", "card-read", "card-write", "card-delete",
-                "card-backups", "card-rollback", "card-audit",
+                "remote-key", "debug-config", "debug-probe",
+                "card-list", "card-stat", "card-read", "card-write",
+                "card-backups", "card-audit",
             ],
             "enabled": bool(values[3]),
             "attached": bool(values[4]),
@@ -482,7 +493,7 @@ class DebugBridgeClient:
         for offset in range(0, length, 512):
             count = min(512, length - offset)
             data, _ = self._request(
-                READ_MEMORY, address=address + offset, arg1=count)
+                READ_MEMORY, address=address + offset, arg0=count)
             if len(data) != count:
                 raise ValueError("debug bridge short memory read")
             output.extend(data)
@@ -503,6 +514,10 @@ class DebugBridgeClient:
                 total = page_total
             if total != page_total or count > page_size or len(data) != 8 + count * 64:
                 raise ValueError("module page geometry differs")
+            if not count and cursor < total:
+                if not cursor:
+                    raise DebugBridgeError(3, MODULES)  # Thin Port has totals only.
+                raise ValueError("incomplete module listing")
             for index in range(count):
                 record = data[8 + index * 64:8 + (index + 1) * 64]
                 name = record[:16].split(b"\0", 1)[0].decode("ascii", "replace")
@@ -566,8 +581,8 @@ class DebugBridgeClient:
         return {"total": total or 0, "plugins": entries}
 
     def logs(self, after=0, count=8, all_records=False):
-        if type(after) is not int or not 0 <= after < 1 << 64:
-            raise ValueError("log cursor must be uint64")
+        if type(after) is not int or not 0 <= after < 1 << 32:
+            raise ValueError("log cursor must be uint32")
         if type(count) is not int or not 1 <= count <= 8:
             raise ValueError("log page count must be 1..8")
         remaining = 0 if all_records else count
@@ -578,29 +593,30 @@ class DebugBridgeClient:
             limit = 8 if all_records else min(8, remaining - len(records))
             if limit <= 0:
                 break
-            data, _ = self._request(LOGS, address=last, arg1=limit)
+            data, _ = self._request(LOGS, arg0=last, arg1=limit)
             if len(data) < 16:
                 raise ValueError("short log page")
             page_last, dropped, page_count = struct.unpack_from("<QII", data, 0)
             if page_count > limit or len(data) != 16 + page_count * 64:
                 raise ValueError("log page geometry differs")
-            if page_count and page_last <= last:
+            if page_count and not last < page_last < 1 << 32:
                 raise ValueError("log cursor did not advance")
             for index in range(page_count):
                 record = data[16 + index * 64:16 + (index + 1) * 64]
                 sequence, time_ms, level, text_bytes = struct.unpack_from("<4I", record, 0)
-                if text_bytes >= 48 or sequence <= last:
+                if text_bytes >= 48 or not last < sequence <= page_last:
                     raise ValueError("log record bounds/order differs")
+                last = sequence
                 records.append({
                     "sequence": sequence,
                     "time_ms": time_ms,
                     "level": level,
                     "text": record[16:16 + text_bytes].decode("utf-8", "replace"),
                 })
-            if page_count:
-                last = page_last
-            else:
+            if not page_count:
                 break
+            if last != page_last:
+                raise ValueError("log page cursor differs from final record")
         return {"after": after, "last_sequence": last, "dropped": dropped, "records": records}
 
     def smoke_snapshot(self):
@@ -881,8 +897,8 @@ class DebugBridgeClient:
 
     def gate_get(self, feature_id=GATE_MASTER):
         if type(feature_id) is not int or (feature_id != GATE_MASTER and
-                                           not 1 <= feature_id <= 31):
-            raise ValueError("gate feature_id must be 1..31 or master (0xffffffff)")
+                                           not 1 <= feature_id <= 35):
+            raise ValueError("gate feature_id must be 1..35 or master (0xffffffff)")
         data, _ = self._request(GATE_GET, arg0=feature_id)
         if len(data) != 24:
             raise ValueError("debug gate reply length differs")
@@ -941,10 +957,12 @@ class DebugBridgeClient:
                 raise ValueError("short diag read reply")
             r_off, r_len, r_total, r_crc = struct.unpack_from("<4I", data)
             chunk = data[16:]
-            if r_off != offset or r_len != len(chunk):
+            if r_off != offset or r_len != len(chunk) or r_len > want:
                 raise ValueError("diag read chunk bounds differ")
+            if (zlib.crc32(chunk) & 0xFFFFFFFF) != r_crc:
+                raise ValueError("diag read chunk crc32 mismatch")
             total = r_total
-            crc = r_crc
+            crc = zlib.crc32(chunk, crc) & 0xFFFFFFFF
             out.extend(chunk)
             offset += r_len
             if r_len == 0 or offset >= r_total:
@@ -1183,8 +1201,8 @@ class DebugBridgeClient:
                 chunk = payload[offset:offset + max_chunk]
                 resp, _ = self._request(
                     FS_WRITE_CHUNK, arg0=sid, address=offset, arg1=len(chunk), data=chunk)
-                if len(resp) != 16:
-                    raise ValueError("debug fs chunk reply length differs")
+                if len(resp) != 16 or struct.unpack_from("<I", resp)[0] != sid:
+                    raise ValueError("debug fs chunk acknowledgement differs")
                 offset += len(chunk)
             commit, _ = self._request(FS_WRITE_COMMIT, arg0=sid)
         except Exception:
@@ -1196,7 +1214,7 @@ class DebugBridgeClient:
         if len(commit) != 56:
             raise ValueError("debug fs commit reply length differs")
         size, exists, flags, crc, reserved = struct.unpack_from("<QIIII", commit)
-        if reserved or not exists or size != len(payload) or commit[24:56] != expected_sha:
+        if reserved or not exists or size != len(payload) or crc != expected_crc or commit[24:56] != expected_sha:
             try:
                 self.card_rollback(name)
             except Exception:
@@ -1225,6 +1243,8 @@ class DebugBridgeClient:
         if len(data) != 20:
             raise ValueError("debug ui tap reply length differs")
         rx, ry, act, injected, preimage_ok = struct.unpack("<5I", data)
+        if (rx, ry, act) != (norm_x, norm_y, UI_ACTIONS[action]):
+            raise ValueError("debug ui tap acknowledgement differs")
         return {
             "norm_x": rx, "norm_y": ry, "action": action,
             "injected": bool(injected), "preimage_ok": bool(preimage_ok),
@@ -1238,8 +1258,8 @@ class DebugBridgeClient:
         if len(data) != 16:
             raise ValueError("debug ui goto reply length differs")
         pid, accepted, preimage_ok, reserved = struct.unpack("<4I", data)
-        if reserved:
-            raise ValueError("debug ui goto reserved non-zero")
+        if reserved or pid != page_id:
+            raise ValueError("debug ui goto acknowledgement differs")
         return {
             "page_id": pid, "page_hex": f"0x{pid:x}",
             "accepted": bool(accepted), "preimage_ok": bool(preimage_ok),
@@ -2316,7 +2336,7 @@ def main(argv=None):
     parser.add_argument("--offset", type=lambda value: int(value, 0))
     parser.add_argument("--hex", dest="hex_text")
     parser.add_argument("--feature", default="master",
-                        help="gate-get: feature id 1..31 or master; gate-set: 1..23 or master")
+                        help="gate-get: feature id 1..35 or master; gate-set: 1..23 or master")
     parser.add_argument("--persist", action="store_true",
                         help="gate-set: persist change to GATE.CFG")
     parser.add_argument("--dump", action="store_true",
@@ -2405,8 +2425,8 @@ def main(argv=None):
     if args.command != "logs" and (args.count != 8 or args.all_records):
         parser.error("--count/--all are only valid with logs")
     if args.command in ("logs", "tail-log"):
-        if args.after < 0 or args.after >= 1 << 64:
-            parser.error("--after must be a uint64 log cursor (0..18446744073709551615)")
+        if args.after < 0 or args.after >= 1 << 32:
+            parser.error("--after must be a uint32 log cursor (0..4294967295)")
         if not 1 <= args.count <= 8:
             parser.error("--count must be 1..8 (use --all to fetch all buffered log records)")
     if args.command in ("modules", "plugin-results") and not 1 <= args.page_size <= 8:

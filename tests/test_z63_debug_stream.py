@@ -127,9 +127,9 @@ class BridgeServer:
                     module["ui_puts"], module["bytes"]))
             return self._reply(operation, request_id, 0, bytes(body))
         if operation == cli.LOGS:
-            if not 1 <= arg1 <= 8:
+            if address or not 1 <= arg1 <= 8:
                 return self._reply(operation, request_id, 1)
-            chosen = [row for row in self.log_records if row["sequence"] > address][:arg1]
+            chosen = [row for row in self.log_records if row["sequence"] > arg0][:arg1]
             last = chosen[-1]["sequence"] if chosen else 0
             body = bytearray(struct.pack("<QII", last, self.log_dropped, len(chosen)))
             for row in chosen:

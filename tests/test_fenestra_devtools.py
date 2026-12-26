@@ -397,6 +397,17 @@ class CardFsHostTests(unittest.TestCase):
 
 
 class DevtoolsCliTests(unittest.TestCase):
+    def test_diagnose_never_dumps_and_handles_count_only_port(self):
+        bridge = FakeBridge()
+        bridge.status = lambda: {"modules": {"total": 5}}
+        bridge.diag_read = unittest.mock.Mock(side_effect=cli.DebugBridgeError(12, cli.DIAG_READ))
+        bridge.modules = unittest.mock.Mock(side_effect=cli.DebugBridgeError(3, cli.MODULES))
+        result = devtools._diagnose_data(bridge)
+        bridge.diag_read.assert_called_once_with(dump=False)
+        self.assertFalse(result["diag"]["available"])
+        self.assertFalse(result["modules"]["available"])
+        self.assertEqual(result["modules"]["total"], 5)
+
     def test_wpd_has_bounded_standard_mtp_builder(self):
         self.assertTrue(callable(getattr(ptp_wpd.WpdPtp, "_mtp_request", None)))
 

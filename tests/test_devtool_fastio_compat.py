@@ -142,6 +142,19 @@ class MockFdbgV2Server:
                 len(self.plugins), len(self.plugins), 4, 0, 1, 1, 0, 1, 1,
             )
             return self._reply(op, req_id, 0, data)
+        if op == cli.READ_MEMORY:
+            if address not in (0xA00001234, 0xA00001434) or not 1 <= arg0 <= 512:
+                return self._reply(op, req_id, 1)
+            return self._reply(op, req_id, 0, bytes((i * 7 + 3) & 0xFF for i in range(arg0)))
+        if op == cli.LOGS:
+            if address or not 1 <= arg1 <= 8:
+                return self._reply(op, req_id, 1)
+            body = bytearray(struct.pack("<QII", arg0 + arg1, 0, arg1))
+            for seq in range(arg0 + 1, arg0 + arg1 + 1):
+                text = f"log-{seq}".encode("ascii")
+                body.extend(struct.pack("<4I", seq, seq * 10, 1, len(text)))
+                body.extend(text.ljust(48, b"\0"))
+            return self._reply(op, req_id, 0, bytes(body))
         if op == cli.FS_LIST:
             dir_name = payload.decode("ascii")
             rows = self.entries.get(dir_name)
@@ -267,7 +280,7 @@ class MockFdbgV2Server:
             return self._reply(op, req_id, 0, struct.pack("<4I", len(self.diag_text), crc, 1, 0))
         if op == cli.DIAG_READ:
             chunk = self.diag_text[arg0:arg0 + arg1]
-            crc = zlib.crc32(self.diag_text) & 0xFFFFFFFF
+            crc = zlib.crc32(chunk) & 0xFFFFFFFF
             return self._reply(op, req_id, 0, struct.pack("<4I", arg0, len(chunk), len(self.diag_text), crc) + chunk)
         if op == cli.PLUGIN_RESULTS:
             chosen = self.plugins[arg0:arg0 + arg1]
@@ -320,6 +333,59 @@ class DevtoolFastIoCompatTests(unittest.TestCase):
         for bad in ("A/B", "A\\B", "..", "CON", "X" * 13, "bad dir"):
             with self.assertRaises(ValueError, msg=bad):
                 self.bridge.card_list(bad)
+
+    def test_read_memory_and_log_cursor_use_arg0(self):
+        data = self.bridge.read_memory(0xA00001234, 600)
+        self.assertEqual(data, bytes((i * 7 + 3) & 0xFF for i in range(512))
+                         + bytes((i * 7 + 3) & 0xFF for i in range(88)))
+        reads = [r for r in self.server.requests if r[0] == cli.READ_MEMORY]
+        self.assertEqual([(r[1], r[2], r[3]) for r in reads],
+                         [(512, 0xA00001234, 0), (88, 0xA00001434, 0)])
+
+        doc = self.bridge.logs(after=4, count=2)
+        self.assertEqual(doc["last_sequence"], 6)
+        self.assertEqual([r["sequence"] for r in doc["records"]], [5, 6])
+        log_requests = [r for r in self.server.requests if r[0] == cli.LOGS]
+        self.assertEqual([(r[1], r[2], r[3]) for r in log_requests], [(4, 0, 2)])
+
+    def test_legacy_v2_argument_fallback_is_read_only(self):
+        def legacy(raw):
+            _, _, op, rid, arg0, address, arg1, _ = struct.unpack_from("<4sHHIIQII", raw)
+            if arg0:
+                return self.server._reply(op, rid, 1)
+            if op == cli.READ_MEMORY:
+                return self.server._reply(op, rid, 0, bytes(arg1))
+            self.assertEqual((op, address, arg1), (cli.LOGS, 42, 1))
+            return self.server._reply(op, rid, 0, bytes(16))
+
+        with mock.patch.object(self.client, "query", side_effect=lambda op, raw: legacy(raw)) as query:
+            self.assertEqual(self.bridge.read_memory(0xA00001234, 4), bytes(4))
+            self.assertEqual(self.bridge.logs(after=42, count=1)["records"], [])
+            with self.assertRaises(cli.DebugBridgeError):
+                self.bridge.config_set(1, 7)
+            self.assertEqual(query.call_count, 5)
+
+    def test_module_count_alone_is_not_an_empty_listing(self):
+        with mock.patch.object(self.bridge, "_request", return_value=(struct.pack("<II", 5, 0), 0)):
+            with self.assertRaises(cli.DebugBridgeError) as caught:
+                self.bridge.modules()
+            self.assertEqual(caught.exception.status, 3)
+
+    def test_diag_crc_and_ui_acknowledgements(self):
+        self.server.diag_text = b"diagnostic" * 140
+        self.bridge.max_chunk_target = 512
+        result = self.bridge.diag_read()
+        self.assertEqual(result["crc32"], f"0x{zlib.crc32(self.server.diag_text):08x}")
+        with mock.patch.object(self.bridge, "_request") as request:
+            request.return_value = (struct.pack("<4I", 0, 1, 1, 0) + b"x", 0)
+            with self.assertRaisesRegex(ValueError, "crc32"):
+                self.bridge.diag_read()
+            request.return_value = (struct.pack("<5I", 1, 2, 0, 1, 1), 0)
+            with self.assertRaisesRegex(ValueError, "acknowledgement"):
+                self.bridge.ui_tap(1, 2, "release")
+            request.return_value = (struct.pack("<4I", 690, 1, 1, 0), 0)
+            with self.assertRaisesRegex(ValueError, "acknowledgement"):
+                self.bridge.ui_goto(0x7000)
 
     def test_chunked_card_read_and_write_backup_rollback(self):
         with tempfile.TemporaryDirectory() as tmp:

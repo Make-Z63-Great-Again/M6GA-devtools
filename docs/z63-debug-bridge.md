@@ -62,7 +62,7 @@ FDBG v2 扩展 opcode（`17..35`，仅 `protocol=2`）：
 
 | opcode | 名称 | 性质 | 主机侧边界 |
 |---|---|---|---|
-| `17` | `GATE_GET` | 只读 | `feature_id` 为 `master` 或 `1..31` |
+| `17` | `GATE_GET` | 只读 | `feature_id` 为 `master` 或 `1..35` |
 | `18` | `GATE_SET` | 受控写 | 只允许 `master` 或 `1..23`，**拒绝 `>= 24`** |
 | `19` / `20` | `DIAG_DUMP` / `DIAG_READ` | 写卡 / 只读 | `DUMP` 在卡上生成 `DIAG.TXT`，需单独批准 |
 | `21` | `FLAG_CLEAR` | 受控写 | 删除异常标记，`flag_clear(backup=True)` 先留 `.BAK` |
@@ -233,7 +233,7 @@ PTP 只读操作。它要求 `protocol=2`，所有写卡命令先过 `_require_w
 | `read-all [--no-fenestra]` | 只读 | 标准 PTP 读 + `FS_STAT` / `FS_READ_CHUNK` |
 | `list` / `backups` / `audit` | 只读 | `FS_LIST` / `FS_BACKUPS` / `FS_AUDIT` |
 | `doctor [--require-write]` | 只读 | `GATE_GET`（master、`24`、`31`） |
-| `diagnose` | **含写卡**：`diag_read(dump=True)` | `DIAG_DUMP` + `DIAG_READ` |
+| `diagnose` | 只读已有 DIAG.TXT | `DIAG_READ` |
 | `smoke` | 受控（相机侧模块健康自检） | `REMOTE_TEST(12)` |
 | `put` / `deploy` | **写卡** | `FS_WRITE_BEGIN/CHUNK/COMMIT`，失败自动 `FS_ROLLBACK` |
 | `delete` / `rollback` / `conclude` | **写卡** | `FS_DELETE` / `FS_ROLLBACK` |
@@ -296,7 +296,7 @@ python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
 构建器需要的授权原厂输入由维护者本地提供；命令示例不保存其路径或文件名。
 本仓库构建和测试不写卡、不运行 QEMU、不声明物理相机验收。
 
-## 与 M6GA-Fenestra v0.4.0-alpha.3 的兼容边界
+## 与 M6GA-Fenestra v0.4.0-alpha.3 和 alpha.4 的兼容边界
 
 - `M6GA-Fenestra` `main`（`v0.4.0-alpha.3`，`99d60bb3`）的 `z63-c201` Port 暴露核心
   `FXP2` 能力（`STATUS`、`ECHO`、`IDENTITY`、`RTOS_MONITOR`、`LINUX_BRIDGE`），
@@ -308,11 +308,15 @@ python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
   的兼容；连接未接线 `op 10` 的版本时，核心探针与直控入口可用
   `host/ptp_client.py hello|identity|status`、`host/ptp_rtos.py`（`op 7`）、
   `host/linux_debug.py`（`op 6`）或 `host/fenestra_devtools.py read-all --no-fenestra`。
+- `v0.4.0-alpha.4` 的 `z63-c201` Port 通过 `camera.debug.control` v2 提供 `op 10`
+  异步邮箱与零拷贝批量 FD 桥；业务协议在 `debug_bridge.wlm` 中。宿主 CLI 已对齐
+  `READ_MEMORY`/`LOGS` 的 `arg0` 字段、`CONFIG_*` 16 B 记录、`REMOTE_KEY`、
+  `UI_TAP/GOTO/STATE` 输出格式以及批量写请求帧，日志游标为 uint32。旧 v2 端点明确返回参数错误时，仅读内存和日志按旧字段重试一次。
+- 配套插件 0.3.2 默认关闭，仅允许查询状态。启用后 `modules` 在只有总数而缺少明细时会报错，依赖明细的 `smoke`、`watch` 和仪表盘也受影响。远程切换、模块健康检查、启动结果、删除和回滚尚未实现。该版本拒绝占位式 DIAG_DUMP，诊断只读取已有文件。上传没有自动备份，不能依赖回滚恢复。带备份清标记遇到已有备份或改名失败时会拒绝操作。
 - `v0.4.0-alpha.3` 的 `GATE.CFG` 为 24 B `FXGT4`（`<8sIII`），且支持 `B:` 或 `A:`
   活动启动盘；`tools/check_gate_cfg.py --source v0.4` 与 `tools/boot-diag-decode.py`
   已覆盖该格式。机身内部 `z63.gate` v1 IPC 目录扩展到 `35`（`safe_format=32`、
-  `dehaze=33`、`noiseflt=34`、`burst_c40=35`），而旧版 `FDBG v2` 线协议的
-  `gate_get` 仍限制为 `1..31`，`gate_set` 仍硬性限制为 `1..23` 或 `master`。
+  `dehaze=33`、`noiseflt=34`、`burst_c40=35`），部分旧版 `FDBG v2` 端点的 `gate_get` 仅支持到 `1..31`（带 32..35 的新目录项会返回参数错误），`gate_set` 硬性限制为 `1..23` 或 `master`；宿主 CLI 已按最新目录接受 `1..35`。
 - 卡目录在 `v0.4.0-alpha.3` 中新增 `FENESTRA/PLUGINS/`（插件 `.wlm`）与
   `FENESTRA/SHUTTER_SOUND/`（快门音 WAV，默认 `HAJIMI.WAV`），`tools/fenestra_deploy.py`
   与 `host/fenestra_devtools.py read-all` 均按子树递归处理。
