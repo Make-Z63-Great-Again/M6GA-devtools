@@ -26,7 +26,14 @@ class SafetyTests(unittest.TestCase):
             self.assertIn(marker, '\n'.join(lines))
 
     def test_bundles(self):
-        self.assertEqual(gate.PROFILES, {**legacy.LAYOUTS, 'r5-c4': legacy.R4})
+        self.assertEqual({k: v for k, v in gate.PROFILES.items() if k != 'v0.4'},
+                         {**legacy.LAYOUTS, 'r5-c4': legacy.R4})
+        self.assertEqual(gate.PROFILES['v0.4'][21], 'debug_bridge')
+        self.assertEqual(gate.PROFILES['v0.4'][30], 'card_write')
+        self.assertEqual(gate.PROFILES['v0.4'][31], 'safe_format')
+        self.assertEqual(gate.PROFILES['v0.4'][32], 'dehaze')
+        self.assertEqual(gate.PROFILES['v0.4'][33], 'noiseflt')
+        self.assertEqual(gate.PROFILES['v0.4'][34], 'burst_c40')
         self.expect(legacy.V1, 'unknown', 1, 'NO_MASK', 'FXGT1_ALL_ON_RISK')
         self.expect(legacy.V2, 'round4', 1, 'ALL_REGISTERED_BITS_SET', 'bit=24 photo_tools')
 
@@ -87,8 +94,34 @@ class SafetyTests(unittest.TestCase):
             self.expect(data, 'unified', 2, 'BAD_MAGIC_OR_LENGTH')
 
     def test_v3_64_bit_mask(self):
-        data = signed(struct.pack('<8sQI', b'FXGT3', 1 << 63, 1))
-        self.expect(data, 'unified', 1, 'UNSUPPORTED_FXGT3', 'bit=63 UNKNOWN')
+        # Z63GateRecV4 layout shared by FXGT3/FXGT4: magic[8], master_on u32, mask_lo u32, mask_hi u32, crc32 u32.
+        data = signed(struct.pack('<8sIII', b'FXGT3', 1, 0, 1 << 31))
+        self.expect(data, 'unified', 1, 'UNSUPPORTED_FXGT3', 'master=1', 'bit=63 UNKNOWN')
+        # Old buggy <8sQI ordering puts mask_lo into master_on and must be rejected as INVALID_MASTER.
+        legacy_wrong = signed(struct.pack('<8sQI', b'FXGT3', (1 << 63) | 2, 1))
+        self.expect(legacy_wrong, 'v0.4', 2, 'INVALID_MASTER')
+
+    def test_v4_fxgt4_and_volatile_dev_mode(self):
+        clear = signed(struct.pack('<8sIII', b'FXGT4', 0, 0, 0))
+        self.expect(clear, 'v0.4', 0, 'version=4', 'crc32=OK', 'master=0', 'set_bits=[]')
+        self.expect(clear, 'unified', 1, 'UNSUPPORTED_FXGT4')
+
+        defaults = signed(struct.pack('<8sIII', b'FXGT4', 1, (1 << 14) | (1 << 31), 0))
+        self.expect(defaults, 'v0.4', 1, 'MASTER_ON',
+                    'bit=14 zh_font DEFAULT_ON', 'bit=31 safe_format DEFAULT_ON')
+
+        dev_and_hi = signed(struct.pack('<8sIII', b'FXGT4', 0, (1 << 21) | (1 << 30), 0x7))
+        self.expect(dev_and_hi, 'v0.4', 1, 'LATENT_BITS',
+                    'bit=21 debug_bridge VOLATILE_DEV_STRIPPED',
+                    'bit=30 card_write VOLATILE_DEV_STRIPPED',
+                    'bit=32 dehaze', 'bit=33 noiseflt', 'bit=34 burst_c40')
+
+        v3_as_v4 = signed(struct.pack('<8sIII', b'FXGT3', 0, 1 << 21, 0))
+        self.expect(v3_as_v4, 'v0.4', 1, 'LEGACY_FXGT3_DECODED_AS_V4',
+                    'bit=21 debug_bridge VOLATILE_DEV_STRIPPED')
+
+        # FXGT2 passed to --source v0.4 holds (cannot clear).
+        self.expect(legacy.encode(0, 0), 'v0.4', 1, 'LEGACY_CATALOG')
 
     def test_default_template(self):
         with TemporaryDirectory() as folder:

@@ -74,7 +74,12 @@ def open_session(args, *, require_bridge=True):
         if client.capabilities & (1 << (BRIDGE_OPERATION - 1)):
             bridge = DebugBridgeClient(client)
         elif require_bridge:
-            raise RuntimeError("endpoint does not advertise FDBG card operations")
+            raise RuntimeError(
+                "endpoint does not advertise FDBG card operations (op 10); "
+                "M6GA-Fenestra v0.4.0-alpha.3 z63-c201 currently exposes core PTP "
+                "ops only (use ptp_client.py hello/identity/status or "
+                "read-all --no-fenestra)"
+            )
         yield transport, client, bridge, hello
     finally:
         stack.close()

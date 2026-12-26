@@ -55,6 +55,24 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(ValueError):request_frame(session,id,2,data)
         self.client.submit(2,b'x');response=self.t.read(0x95e2,(),1056)
         with self.assertRaises(ValueError):parse_response(response,99,1,2)
+    def test_v04_region_bounds_and_dynamic_payload_limit(self):
+        fxr2 = struct.pack('<4sIII', b'FXR2', 2, 2, 32)
+        fxr2 += struct.pack('<4I2Q', 1, 1, 64 * 1024 * 1024, 0, 0x40000000, 1)
+        fxr2 += struct.pack('<4I2Q', 2, 1, 128 * 1024 * 1024, 1, 0xa0000000, (1 << 32) | 1)
+        with patch.object(self.client, 'query', return_value=fxr2):
+            regions = self.client.regions()
+        self.assertEqual([r['size'] for r in regions], [64 * 1024 * 1024, 128 * 1024 * 1024])
+        too_big = struct.pack('<4sIII', b'FXR2', 2, 1, 32)
+        too_big += struct.pack('<4I2Q', 1, 1, 64 * 1024 * 1024 + 1, 0, 0x40000000, 1)
+        with patch.object(self.client, 'query', return_value=too_big):
+            with self.assertRaises(ValueError):
+                self.client.regions()
+        self.client.payload_limit = 2048
+        with patch.object(self.client, 'query', return_value=b'x' * 2048) as mock_query:
+            self.assertEqual(len(self.client.read_region(1, 0, 2048)), 2048)
+            mock_query.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.client.read_region(1, 0, 2049)
 
 
 class _FakeFunction:

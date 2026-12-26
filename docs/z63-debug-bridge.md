@@ -296,6 +296,25 @@ python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
 构建器需要的授权原厂输入由维护者本地提供；命令示例不保存其路径或文件名。
 本仓库构建和测试不写卡、不运行 QEMU、不声明物理相机验收。
 
+## 与 M6GA-Fenestra v0.4.0-alpha.3 的兼容边界
+
+- `M6GA-Fenestra` `main`（`v0.4.0-alpha.3`，`99d60bb3`）的 `z63-c201` Port 暴露核心
+  `FXP2` 能力（`STATUS`、`ECHO`、`IDENTITY`、`RTOS_MONITOR`、`LINUX_BRIDGE`），
+  支持最大 `262144` B 的可选扩展载荷协商与 `64 MiB / 128 MiB` 区域描述符上限
+  （`host/ptp_client.py` 已对齐）。
+- 该基线当前**未接线** `FDBG v2` 调试桥后端（`op 10` / `z63.debug.bridge`）。
+  本仓库的 `FDBG v2` 命令保留对旧版 v0.3 Port 的兼容；连接 `v0.4.0-alpha.3` 时，
+  标准 PTP/核心探针可用 `host/ptp_client.py hello|identity|status` 或
+  `host/fenestra_devtools.py read-all --no-fenestra`。
+- `v0.4.0-alpha.3` 的 `GATE.CFG` 为 24 B `FXGT4`（`<8sIII`），且支持 `B:` 或 `A:`
+  活动启动盘；`tools/check_gate_cfg.py --source v0.4` 与 `tools/boot-diag-decode.py`
+  已覆盖该格式。机身内部 `z63.gate` v1 IPC 目录扩展到 `35`（`safe_format=32`、
+  `dehaze=33`、`noiseflt=34`、`burst_c40=35`），而旧版 `FDBG v2` 线协议的
+  `gate_get` 仍限制为 `1..31`，`gate_set` 仍硬性限制为 `1..23` 或 `master`。
+- 卡目录在 `v0.4.0-alpha.3` 中新增 `FENESTRA/PLUGINS/`（插件 `.wlm`）与
+  `FENESTRA/SHUTTER_SOUND/`（快门音 WAV，默认 `HAJIMI.WAV`），`tools/fenestra_deploy.py`
+  与 `host/fenestra_devtools.py read-all` 均按子树递归处理。
+
 ## 验证边界
 
 宿主测试覆盖真实协议实现、模块状态机、伪 `FXP2/WPD` 传输、C2.01 Port

@@ -10,11 +10,45 @@ ai_model_switch nraw_tier paired_hdr photo_presets prores_ctrl r3d_ne raw_qualit
 video_color_lut zh_font raw_precapture wav_shutter item51.nlog_nr item51.log_type
 item51.view_assist desqueeze debug_bridge af_subject_overlay pixel_shift_merge
 photo_tools'''.split()
+# Exact Z6III C2.01 v0.4.0-alpha.3 registration order (src/platform/z63_c201/z63_ext_gate.c).
+V04_BITS = {
+    0: 'battery_guard',
+    1: 'cfgmenu',
+    2: 'compose',
+    3: 'false_color',
+    4: 'gyro_gcsv',
+    6: 'ai_model_switch',
+    7: 'nraw_tier',
+    8: 'paired_hdr',
+    9: 'photo_presets',
+    11: 'r3d_ne',
+    12: 'raw_quality',
+    13: 'video_color_lut',
+    14: 'zh_font',
+    16: 'wav_shutter',
+    18: 'item51.log_type',
+    19: 'item51.view_assist',
+    21: 'debug_bridge',
+    22: 'af_subject_overlay',
+    23: 'pixel_shift_merge',
+    24: 'photo_tools',
+    25: 'item51.custom_lut',
+    28: 'thermal_stop',
+    29: 'photo_enhance',
+    30: 'card_write',
+    31: 'safe_format',
+    32: 'dehaze',
+    33: 'noiseflt',
+    34: 'burst_c40',
+}
+V04_VOLATILE_DEV_BITS = frozenset((21, 30))
+V04_DEFAULT_BITS = frozenset((14, 31))
 PROFILES = {'round4': R4, 'r5-c4': R4, 'photo': R4[:15] + ['desqueeze', 'debug_bridge', 'photo_enhance'],
-            'unified': R4 + ['photo_enhance', 'item51.custom_lut', 'opengate', 'thermal_guard']}
+            'unified': R4 + ['photo_enhance', 'item51.custom_lut', 'opengate', 'thermal_guard'],
+            'v0.4': V04_BITS}
 TARGETS = ('unified', 'r5-c4')
 C4_BIT = R4.index('wav_shutter')
-FORMATS = {b'FXGT1\0\0\0': 16, b'FXGT2\0\0\0': 20, b'FXGT3\0\0\0': 24}
+FORMATS = {b'FXGT1\0\0\0': 16, b'FXGT2\0\0\0': 20, b'FXGT3\0\0\0': 24, b'FXGT4\0\0\0': 24}
 
 
 def bits(value):
@@ -37,7 +71,9 @@ def inspect(data, source='unknown'):
     valid = zlib.crc32(data[:-4]) == int.from_bytes(data[-4:], 'little')
     lines.append('crc32=OK' if valid else 'BAD_CRC untrusted fields')
     if size == 24:
-        mask, master = struct.unpack_from('<QI', data, 8)
+        # Z63GateRecV4 (shared by FXGT3/FXGT4): magic[8], master_on u32, mask_lo u32, mask_hi u32, crc32 u32.
+        master, mask_lo, mask_hi = struct.unpack_from('<III', data, 8)
+        mask = mask_lo | (mask_hi << 32)
     else:
         master = struct.unpack_from('<I', data, 8)[0]
         mask = struct.unpack_from('<I', data, 12)[0] if size == 20 else None
@@ -53,28 +89,42 @@ def inspect(data, source='unknown'):
         lines.append('NO_MASK FXGT1_ALL_ON_RISK round4_effective_bits=0..24')
     else:
         lines.append(f'mask={mask:#x} set_bits={bits(mask)}')
-        layout = PROFILES.get(source) if size == 20 else None
+        is_v04_target = source == 'v0.4' and size == 24
+        layout = PROFILES.get(source) if (size == 20 or is_v04_target) else None
         if not layout:
-            lines.append('UNSUPPORTED_FXGT3' if size == 24 else 'UNKNOWN_CATALOG')
+            lines.append(f'UNSUPPORTED_FXGT{version}' if size == 24 else 'UNKNOWN_CATALOG')
+        elif is_v04_target:
+            if version == '3':
+                lines.append('LEGACY_FXGT3_DECODED_AS_V4')
         elif source not in TARGETS:
             lines.append('LEGACY_CATALOG')
-        if layout and mask & ((1 << len(layout)) - 1) == (1 << len(layout)) - 1:
+        if isinstance(layout, list) and mask & ((1 << len(layout)) - 1) == (1 << len(layout)) - 1:
             lines.append('ALL_REGISTERED_BITS_SET')
         for bit in bits(mask):
-            if layout:
+            if isinstance(layout, dict):
+                name = layout.get(bit, 'RESERVED')
+            elif isinstance(layout, list):
                 name = layout[bit] if bit < len(layout) else 'RESERVED'
             elif size == 20:
                 name = '/'.join(sorted({p[bit] if bit < len(p) else 'RESERVED'
-                                        for p in PROFILES.values()}))
+                                        for p in PROFILES.values() if isinstance(p, list)}))
             else:
                 name = 'UNKNOWN'
-            lines.append(f'RISK bit={bit} {name}')
+            tags = []
+            if is_v04_target and bit in V04_VOLATILE_DEV_BITS:
+                tags.append('VOLATILE_DEV_STRIPPED')
+            elif is_v04_target and bit in V04_DEFAULT_BITS:
+                tags.append('DEFAULT_ON')
+            suffix = (' ' + ' '.join(tags)) if tags else ''
+            lines.append(f'RISK bit={bit} {name}{suffix}')
     if not valid:
         return 2, lines
     if master:
         lines.append('MASTER_ON')
     elif mask:
         lines.append('LATENT_BITS')
+    if source == 'v0.4':
+        return int(size != 24 or master != 0 or mask != 0), lines
     return int(size != 20 or source not in TARGETS or master != 0 or mask != 0), lines
 
 
