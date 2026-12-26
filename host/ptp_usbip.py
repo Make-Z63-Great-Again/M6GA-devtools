@@ -4,7 +4,6 @@ The server is QEMU's `-machine usbip=tcp:<host>:<port>` endpoint. Only
 standard read opcodes and the four audited FXP2 vendor operations are allowed.
 """
 import secrets
-import select
 import socket
 import struct
 import time
@@ -90,13 +89,34 @@ class UsbIpPtp:
         return bytes(chunks)
 
     def _import_device(self):
+        self.boot_deadline = None
+        end = None
+        if self.wait_for_boot:
+            self.boot_deadline = time.monotonic() + 180
+            # A QEMU listener can be up before the camera has enumerated.
+            while True:
+                now = time.monotonic()
+                if now >= self.boot_deadline:
+                    raise TimeoutError("no camera enumerated on USB/IP")
+                end = min(self.boot_deadline, now + self.sock.gettimeout())
+                self.sock.sendall(struct.pack(">HHI", USBIP_VERSION, 0x8005, 0))
+                ver, op, status, count = struct.unpack(">HHII", self._recvn(self.sock, 12, end))
+                if (ver, op, status) != (USBIP_VERSION, 5, 0) or count > 1:
+                    raise IOError("invalid QEMU USB/IP device list")
+                if count:
+                    dev = self._recvn(self.sock, 312, end)
+                    if dev[256:288].rstrip(b"\0") != BUSID:
+                        raise IOError("unexpected USB/IP bus id")
+                    self._recvn(self.sock, 4 * dev[311], end)
+                    break
+                time.sleep(min(0.25, max(0, self.boot_deadline - time.monotonic())))
         request = struct.pack(">HHI", USBIP_VERSION, USBIP_OP_IMPORT, 0) + \
             BUSID.ljust(32, b"\0")
         self.sock.sendall(request)
-        version, code, status = struct.unpack(">HHI", self._recvn(self.sock, 8))
+        version, code, status = struct.unpack(">HHI", self._recvn(self.sock, 8, end))
         if status or (version & 0xff) != (USBIP_VERSION & 0xff) or code != 0x0003:
             raise IOError(f"USB/IP import failed status={status} code={code:#x}")
-        descriptor = self._recvn(self.sock, 312)
+        descriptor = self._recvn(self.sock, 312, end)
         self.vid, self.pid = struct.unpack(">HH", descriptor[300:304])
 
     def _submit(self, ep, direction, length=0, setup=b"\0" * 8, data=b"", *, boot=False, deadline=None):
@@ -108,11 +128,20 @@ class UsbIpPtp:
         header = struct.pack(">IIIII", USBIP_CMD_SUBMIT, seq, 0x00010002,
                              direction, ep)
         header += struct.pack(">IiiiI", 0, amount, 0, 0, 0) + setup
+        if self.boot_deadline is not None and (boot or ep == 0):
+            now = time.monotonic()
+            deadline = self.boot_deadline if boot else min(self.boot_deadline, now + self.sock.gettimeout())
+            if now >= deadline:
+                raise TimeoutError("USB/IP startup deadline expired before the first command")
+        if ep:
+            self.boot_deadline = None
         self.sock.sendall(header + (b"" if direction else data))
-        # The guest may enumerate before Linux lets the camera arm bulk OUT.
-        if boot and not select.select([self.sock], [], [], 180)[0]:
-            raise TimeoutError("PTP startup timed out waiting for bulk OUT. Check the guest Linux image.")
-        raw = self._recvn(self.sock, 48, deadline)
+        try:
+            raw = self._recvn(self.sock, 48, deadline)
+        except TimeoutError as exc:
+            if boot:
+                raise TimeoutError("PTP startup timed out waiting for bulk OUT. Check the guest Linux image.") from exc
+            raise
         cmd, reply_seq = struct.unpack_from(">II", raw)
         status, actual = struct.unpack_from(">ii", raw, 20)
         # This synchronous client has exactly one outstanding request.
