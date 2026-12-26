@@ -277,6 +277,28 @@ class FakeSession:
 
 
 class StandardPtpTests(unittest.TestCase):
+    def test_empty_slot_is_listed_without_sending_storage_requests(self):
+        transport = FakeStandardTransport()
+        reader = StandardCardReader(transport)
+        reader.storage_ids = lambda: [0x20000, transport.storage]
+        inventory = reader.inventory()
+        self.assertEqual(inventory['storages'][0], {'id': 0x20000, 'available': False})
+        self.assertTrue(inventory['entries'])
+        self.assertFalse(inventory['errors'])
+        self.assertFalse(any(0x20000 in params for _, params, _ in transport.calls))
+
+    def test_standard_only_timeout_is_a_failed_read(self):
+        transport = FakeStandardTransport()
+        transport.standard = unittest.mock.Mock(side_effect=TimeoutError('PTP timeout'))
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(
+                devtools, 'open_session', FakeSession(FakeBridge(), transport).open):
+            args = devtools.build_parser().parse_args([
+                'read-all', '--no-fenestra', '--output', tmp])
+            result = devtools.command_read_all(args)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['errors'][0]['error'], 'PTP timeout')
+        transport.standard.assert_called_once()
+
     def test_object_info_and_string_bounds(self):
         raw = object_info(1, 0x000D, 1234, "DSC_0001.NEF", 2)
         parsed = parse_object_info(raw)

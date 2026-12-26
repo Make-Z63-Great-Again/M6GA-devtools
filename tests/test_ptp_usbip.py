@@ -1,0 +1,69 @@
+import struct
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
+import fenestra_devtools as cli
+from ptp_usbip import UsbIpPtp
+
+
+class UsbIpStartupTest(unittest.TestCase):
+    def setUp(self):
+        self.cam = UsbIpPtp('fixture', wait_for_boot=True)
+        self.cam.ep_in, self.cam.ep_out = 1, 2
+        self.cam.sock = Mock()
+        self.cam.sock.recv.side_effect = lambda _: struct.pack('>II40x', 3, self.cam.seq)
+
+    @patch('ptp_usbip.select.select')
+    def test_first_command_only(self, wait):
+        wait.return_value = ([self.cam.sock], [], [])
+        for tid in (1, 2):
+            self.cam._bulk_in = Mock(return_value=(
+                struct.pack('<IHHIB', 13, 2, 0x1001, tid, 7) +
+                struct.pack('<IHHI', 12, 3, 0x2001, tid)))
+            self.assertEqual(self.cam._transaction(0x1001, maximum=1), b'\x07')
+        wait.assert_called_once_with([self.cam.sock], [], [], 180)
+        self.assertEqual(self.cam.sock.sendall.call_count, 2)
+
+    @patch('ptp_usbip.select.select', return_value=([], [], []))
+    def test_no_replay_or_close_session_after_timeout(self, wait):
+        sock = self.cam.sock
+        with self.assertRaises(TimeoutError):
+            self.cam._transaction(0x1001, maximum=64)
+        with self.assertRaises(RuntimeError):
+            self.cam._transaction(0x1001, maximum=64)
+        self.cam.close()
+        sock.sendall.assert_called_once()
+        sock.close.assert_called_once()
+
+    @patch('ptp_usbip.UsbIpPtp', side_effect=TimeoutError)
+    def test_cli_preserves_explicit_timeout(self, transport):
+        for flags, ms, boot in (([], 10000, True), (['--timeout', '3'], 3000, False)):
+            args = cli.build_parser().parse_args(['--usbip', 'fixture', *flags, 'read-all', '--output', 'unused'])
+            with self.assertRaises(TimeoutError), cli.open_session(args):
+                self.fail('unexpected connection')
+            transport.assert_called_with('fixture', timeout_ms=ms, wait_for_boot=boot)
+
+    @patch('fenestra_devtools.Client')
+    @patch('ptp_transport.open_transport')
+    def test_standard_reads_skip_hello_and_respect_native_timeout(self, transport, client):
+        for flags, ms in (([], None), (['--timeout', '12.5'], 12500)):
+            args = cli.build_parser().parse_args([
+                *flags, 'read-all', '--no-fenestra', '--output', 'unused'])
+            with cli.open_session(args, require_bridge=False) as (cam, _, bridge, _):
+                self.assertIs(cam, transport.return_value.__enter__.return_value)
+                self.assertIsNone(bridge)
+            self.assertEqual(transport.call_args.kwargs['timeout_ms'], ms)
+        client.assert_not_called()
+
+    @patch('fenestra_devtools.Client')
+    @patch('ptp_usbip.UsbIpPtp')
+    def test_bridge_commands_still_require_hello(self, transport, client):
+        client.return_value.hello.side_effect = TimeoutError
+        args = cli.build_parser().parse_args(['--usbip', 'fixture', 'doctor'])
+        with self.assertRaises(TimeoutError), cli.open_session(args):
+            self.fail('unexpected bridge session')
+        client.return_value.hello.assert_called_once_with()
+        transport.return_value.__exit__.assert_called_once()

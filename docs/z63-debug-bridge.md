@@ -307,7 +307,9 @@ python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
   扩展 Port 分支（`feat/z63-debug-control-20261226` + `M6GA-Plugins` `debug_bridge.wlm`）
   的兼容；连接未接线 `op 10` 的版本时，核心探针与直控入口可用
   `host/ptp_client.py hello|identity|status`、`host/ptp_rtos.py`（`op 7`）、
-  `host/linux_debug.py`（`op 6`）或 `host/fenestra_devtools.py read-all --no-fenestra`。
+  `host/linux_debug.py`（`op 6`）。
+- 只读标准 PTP 时用 `host/fenestra_devtools.py read-all --no-fenestra --output <dir>`。此模式不发送 FXP2 HELLO，保留空卡槽信息并跳过空槽查询。需要调试桥的命令仍要通过握手和权限检查。
+- 模拟器冷启动可能先枚举 USB，随后才接受 PTP。使用 `--usbip` 时仅首条 GetDeviceInfo 的 bulk OUT 回执默认最多等待 180 秒，常规传输仍为 10 秒。显式 `--timeout` 按秒指定，覆盖 USB/IP 首包等待，也传递给 WinUSB 和 PyUSB。WPD 传输由系统管理。超时后不自动重发命令。
 - `v0.4.0-alpha.4` 的 `z63-c201` Port 通过 `camera.debug.control` v2 提供 `op 10`
   异步邮箱与零拷贝批量 FD 桥；业务协议在 `debug_bridge.wlm` 中。宿主 CLI 已对齐
   `READ_MEMORY`/`LOGS` 的 `arg0` 字段、`CONFIG_*` 16 B 记录、`REMOTE_KEY`、

@@ -4,6 +4,7 @@ The server is QEMU's `-machine usbip=tcp:<host>:<port>` endpoint. Only
 standard read opcodes and the four audited FXP2 vendor operations are allowed.
 """
 import secrets
+import select
 import socket
 import struct
 import time
@@ -22,7 +23,7 @@ BUSID = b"1-1"
 
 class UsbIpPtp:
     def __init__(self, address, *, timeout_ms=5000, profile="auto",
-                 read_chunk=65536):
+                 read_chunk=65536, wait_for_boot=False):
         if not isinstance(address, str) or not address:
             raise ValueError("USB/IP address required")
         if not 1 <= timeout_ms <= 300000:
@@ -31,6 +32,7 @@ class UsbIpPtp:
             raise ValueError("USB/IP read chunk 512..1 MiB")
         self.address = address
         self.timeout_ms = timeout_ms
+        self.wait_for_boot = wait_for_boot
         self.read_chunk = read_chunk
         self.expected_profile = check_profile(profile)
         self.sock = None
@@ -87,10 +89,9 @@ class UsbIpPtp:
         descriptor = self._recvn(self.sock, 312)
         self.vid, self.pid = struct.unpack(">HH", descriptor[300:304])
 
-    def _submit(self, ep, direction, length=0, setup=b"\0" * 8, data=b""):
+    def _submit(self, ep, direction, length=0, setup=b"\0" * 8, data=b"", *, boot=False):
         if self.sock is None or self.tainted:
-            if self.tainted:
-                raise RuntimeError("USB/IP transport is tainted")
+            raise RuntimeError("USB/IP transport closed or uncertain")
         self.seq += 1
         seq = self.seq
         amount = length if direction else len(data)
@@ -98,6 +99,9 @@ class UsbIpPtp:
                              direction, ep)
         header += struct.pack(">IiiiI", 0, amount, 0, 0, 0) + setup
         self.sock.sendall(header + (b"" if direction else data))
+        # The guest may enumerate before Linux lets the camera arm bulk OUT.
+        if boot and not select.select([self.sock], [], [], 180)[0]:
+            raise TimeoutError("PTP startup timed out waiting for bulk OUT. Check the guest Linux image.")
         while True:
             raw = self._recvn(self.sock, 48)
             cmd, reply_seq = struct.unpack(">II", raw[:8])
@@ -123,8 +127,8 @@ class UsbIpPtp:
             raise IOError(f"USB/IP control request failed: {status}")
         return data
 
-    def _bulk_out(self, endpoint, data):
-        status, _ = self._submit(endpoint, 0, data=data)
+    def _bulk_out(self, endpoint, data, *, boot=False):
+        status, _ = self._submit(endpoint, 0, data=data, boot=boot)
         if status:
             self.tainted = True
             raise IOError(f"USB/IP bulk OUT failed: {status}")
@@ -191,10 +195,7 @@ class UsbIpPtp:
         command = PTP_HEADER.pack(12 + 4 * len(params), 1, opcode, tid)
         if params:
             command += struct.pack(f"<{len(params)}I", *params)
-        self._bulk_out(self.ep_out, command)
-        if payload is not None:
-            data = PTP_HEADER.pack(12 + len(payload), 2, opcode, tid) + bytes(payload)
-            self._bulk_out(self.ep_out, data)
+
         def fill(need):
             while len(self.buffer) < need:
                 part = self._bulk_in(self.ep_in, self.read_chunk)
@@ -223,6 +224,11 @@ class UsbIpPtp:
 
         data_payload = None
         try:
+            boot = self.wait_for_boot and tid == 1 and opcode == 0x1001 and payload is None
+            self._bulk_out(self.ep_out, command, boot=boot)
+            if payload is not None:
+                data = PTP_HEADER.pack(12 + len(payload), 2, opcode, tid) + bytes(payload)
+                self._bulk_out(self.ep_out, data)
             for _ in range(4):
                 kind, code, body = container()
                 if kind == 2:

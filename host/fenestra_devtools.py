@@ -56,19 +56,25 @@ def _read_json(path):
 @contextmanager
 def open_session(args, *, require_bridge=True):
     stack = ExitStack()
+    timeout = 10.0 if args.timeout is None else args.timeout
+    timeout_ms = int(timeout * 1000)
     try:
         if getattr(args, "usbip", None):
             from ptp_usbip import UsbIpPtp
             transport = stack.enter_context(UsbIpPtp(
-                args.usbip, timeout_ms=int(getattr(args, "timeout", 10.0) * 1000)))
+                args.usbip, timeout_ms=timeout_ms, wait_for_boot=args.timeout is None))
         else:
             from ptp_transport import open_transport
             transport = stack.enter_context(open_transport(
                 serial=args.serial,
                 device_index=args.device_index,
+                timeout_ms=timeout_ms if args.timeout is not None else None,
                 detach_kernel_driver=args.detach_kernel_driver,
             ))
-        client = Client(transport, timeout=min(300.0, max(3.0, args.timeout)))
+        if not require_bridge and args.no_fenestra:
+            yield transport, None, None, None
+            return
+        client = Client(transport, timeout=min(300.0, max(3.0, timeout)))
         hello = client.hello()
         bridge = None
         if client.capabilities & (1 << (BRIDGE_OPERATION - 1)):
@@ -276,6 +282,8 @@ def command_read_all(args):
                 result["errors"].append({"source": "fenestra", "error": str(exc)})
                 if not args.no_ptp:
                     result["ok"] = False
+        if args.no_fenestra and result["errors"]:
+            result["ok"] = False
         result["totals"] = {
             "standard_files": len(result["files"]),
             "fenestra_files": len(result["fenestra"]),
@@ -683,7 +691,9 @@ def build_parser():
     parser.add_argument("--serial")
     parser.add_argument("--device-index", type=int)
     parser.add_argument("--detach-kernel-driver", action="store_true")
-    parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument("--timeout", type=float,
+                        help="seconds for FXP2 and USB transfers (WinUSB, PyUSB or USB/IP). "
+                             "Default FXP2 and USB/IP 10, first USB/IP command up to 180")
     parser.add_argument("--debug", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -692,8 +702,10 @@ def build_parser():
     read_all.add_argument("--path", help="only objects whose relative path starts with PREFIX")
     read_all.add_argument("--force", action="store_true", help="re-download even if final exists")
     read_all.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK)
-    read_all.add_argument("--no-ptp", action="store_true")
-    read_all.add_argument("--no-fenestra", action="store_true")
+    source = read_all.add_mutually_exclusive_group()
+    source.add_argument("--no-ptp", action="store_true")
+    source.add_argument("--no-fenestra", action="store_true",
+                        help="standard PTP only, without the FXP2 handshake")
     read_all.add_argument("--fail-fast", action="store_true")
 
     put = sub.add_parser("put", help="atomically write one file under A:\\FENESTRA\\")

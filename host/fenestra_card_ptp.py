@@ -190,6 +190,10 @@ class StandardCardReader:
         events = []
         infos = {}
         for storage_id in self.storage_ids():
+            # A zero logical storage number denotes a slot with no medium.
+            if storage_id and (storage_id & 0xffff) == 0:
+                storages.append({"id": storage_id, "available": False})
+                continue
             try:
                 info = self.storage_info(storage_id)
             except Exception as exc:
