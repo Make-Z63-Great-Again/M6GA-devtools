@@ -90,17 +90,25 @@ FS_CHECK_CRC32 = 1
 FS_CHECK_SHA256 = 2
 UI_NORM_MAX = 10000
 UI_ACTIONS = {"tap": 0, "press": 1, "release": 2}
+# Standalone C2.01 pages only. Plugin subpages can require a parent selection.
+MENU_PAGES = {
+    "setup": (690, "设定菜单"),
+    "fenestra": (0x7000, "扩展功能"),
+    "apps": (0x7001, "扩展应用"),
+    "photo": (0x7010, "照片功能"),
+    "video": (0x7011, "视频功能"),
+    "assist": (0x7017, "通用功能"),
+    "focus": (0x7012, "对焦与识别"),
+    "other": (0x7019, "其他功能"),
+    "system": (0x7013, "系统设置"),
+    "about": (0x7016, "关于 Fenestra"),
+}
 UI_PAGE_ALIASES = {
-    "setup": 690,
-    "fenestra": 0x7000,
+    **{name: page for name, (page, _) in MENU_PAGES.items()},
+    # Keep legacy aliases for low-level clients and older Ports.
     "h265": 0x7004,
     "nraw": 0x7005,
     "desqueeze": 0x7006,
-    "photo": 0x7010,
-    "video": 0x7011,
-    "focus": 0x7012,
-    "system": 0x7013,
-    "assist": 0x7017,
     "debug": 0x7018,
 }
 
@@ -176,6 +184,9 @@ def parse_ui_page(text):
     key = str(text).strip().lower()
     if key in UI_PAGE_ALIASES:
         return UI_PAGE_ALIASES[key]
+    for page, title in MENU_PAGES.values():
+        if key == title.lower():
+            return page
     return int(key, 0)
 
 STATUS_NAMES = {
@@ -926,6 +937,8 @@ class DebugBridgeClient:
         if len(data) != 24:
             raise ValueError("debug gate reply length differs")
         fid, master_on, armed, visible, persisted, reserved = struct.unpack("<6I", data)
+        if fid != feature_id or master_on > 1 or (fid != GATE_MASTER and armed > 1):
+            raise ValueError("debug gate reply identity or flags differ")
         if reserved:
             raise ValueError("debug gate reply reserved non-zero")
         return {
