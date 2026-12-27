@@ -96,6 +96,12 @@ UI_PAGE_ALIASES = {
     "h265": 0x7004,
     "nraw": 0x7005,
     "desqueeze": 0x7006,
+    "photo": 0x7010,
+    "video": 0x7011,
+    "focus": 0x7012,
+    "system": 0x7013,
+    "assist": 0x7017,
+    "debug": 0x7018,
 }
 
 CARD_MAX_SEGMENTS = 8
@@ -779,10 +785,16 @@ class DebugBridgeClient:
         if name not in KEY_CODES:
             raise ValueError("key code must be one of up/down/left/right/ok/menu/back")
         data, _ = self._request(REMOTE_KEY, arg0=KEY_CODES[name])
-        if len(data) != 16:
+        if len(data) == 8:
+            # Thin Port returns the key ID and its one-based event bit only.
+            echoed, mask = struct.unpack("<2I", data)
+            valid = mask == 1 << (KEY_CODES[name] - 1)
+        elif len(data) == 16:
+            echoed, mask, injected, reserved = struct.unpack("<4I", data)
+            valid = mask == KEY_MASKS[name] and injected == 1 and reserved == 0
+        else:
             raise ValueError("remote key payload length differs")
-        echoed, mask, injected, reserved = struct.unpack("<4I", data)
-        if echoed != KEY_CODES[name] or mask != KEY_MASKS[name] or injected != 1 or reserved:
+        if echoed != KEY_CODES[name] or not valid:
             raise ValueError("remote key acknowledgement differs")
         return {
             "code": name,
@@ -1273,10 +1285,10 @@ class DebugBridgeClient:
         if page_id <= 0 or page_id > 0xFFFFFFFF:
             raise ValueError("ui page id must be positive uint32")
         data, _ = self._request(UI_GOTO, arg0=page_id)
-        if len(data) != 16:
+        if len(data) not in (12, 16):
             raise ValueError("debug ui goto reply length differs")
-        pid, accepted, preimage_ok, reserved = struct.unpack("<4I", data)
-        if reserved or pid != page_id:
+        pid, accepted, preimage_ok = struct.unpack_from("<3I", data)
+        if any(data[12:]) or pid != page_id or accepted > 1 or preimage_ok > 1:
             raise ValueError("debug ui goto acknowledgement differs")
         return {
             "page_id": pid, "page_hex": f"0x{pid:x}",
@@ -1285,19 +1297,24 @@ class DebugBridgeClient:
 
     def ui_state(self):
         data, _ = self._request(UI_STATE)
-        if len(data) != 32:
+        if len(data) not in (32, 40):
             raise ValueError("debug ui state reply length differs")
-        page_id, selected_row, rows, master_on, armed_mask, flags, preimage_ok, reserved = \
-            struct.unpack("<8I", data)
-        if reserved:
+        page_id, selected_row, rows, master_on, armed_mask, flags, preimage_ok, high = \
+            struct.unpack_from("<8I", data)
+        if len(data) == 32 and high:
             raise ValueError("debug ui state reserved non-zero")
+        if master_on > 1 or preimage_ok > 1 or flags & ~15:
+            raise ValueError("debug ui state flags differ")
+        # Legacy state echoes the last goto, with no live cursor. Never export the pointer.
+        live = len(data) == 40 and bool(struct.unpack_from("<Q", data, 32)[0])
         return {
+            "live_page": live,
             "page_id": page_id,
             "page_hex": f"0x{page_id:x}",
             "selected_row": selected_row,
             "rows": rows,
             "master_on": bool(master_on),
-            "armed_mask": f"0x{armed_mask:08x}",
+            "armed_mask": f"0x{high << 32 | armed_mask:08x}",
             "menu_installed": bool(flags & 1),
             "ui_tap_confirmed": bool(flags & 2),
             "ui_goto_confirmed": bool(flags & 4),
@@ -2370,7 +2387,7 @@ def main(argv=None):
     parser.add_argument("--y", type=int, help="ui-tap: normalized Y (0..10000)")
     parser.add_argument("--tap-action", choices=sorted(UI_ACTIONS), default="tap",
                         help="ui-tap: tap/press/release")
-    parser.add_argument("--page", help="ui-goto: setup/fenestra/h265/nraw/desqueeze or page id")
+    parser.add_argument("--page", help="ui-goto: " + "/".join(UI_PAGE_ALIASES) + " or page id")
     parser.add_argument("--json", action="store_true",
                         help="emit deterministic JSON (the default; explicit for wrappers)")
     parser.add_argument("--keys", help="comma-separated whitelist keys for pipeline")

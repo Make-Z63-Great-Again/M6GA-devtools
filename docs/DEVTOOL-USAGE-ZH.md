@@ -1,6 +1,6 @@
 # Fenestra Z6III DevTool 使用说明（电脑端）
 
-本工具通过 USB/PTP（Windows 支持 WPD 与 WinUSB 双通道自动回退，Linux/macOS 支持 PyUSB/libusb）连接 Nikon Z6III（C 2.01），用于只读诊断及 `A:\FENESTRA\` 白名单范围内的受控文件操作。**不支持也不暴露 Flash/NOR/NAND/NVM 写入或刷固件命令。**
+本工具通过 USB/PTP（Windows 支持 WPD 与 WinUSB 双通道自动回退，Linux/macOS 支持 PyUSB/libusb）连接 Nikon Z6III（C 2.01），用于只读诊断、菜单自动调试及 `A:\FENESTRA\` 白名单范围内的受控文件操作。**不支持也不暴露 Flash/NOR/NAND/NVM 写入或刷固件命令。**
 
 ## 1. 怎么连接
 
@@ -38,6 +38,27 @@ python -B host\z63_debug_cli.py status --json
 | 审计日志 | `card-audit` | 只读 | 读取相机端操作审计日志 |
 
 > 写入范围限制：`card-put` / `card-delete` 仅允许 `A:\FENESTRA\` 根目录及 `FONTS`、`PORTS`、`SND`、`PLUGINS` 子目录下的白名单扩展名（`.cfg/.txt/.log/.bin/.wlm/.hif/.jsn/.json/.nor/.0/.1/.wav`），ASCII 路径 `< 48` 字节；`BACKUP/`、`AUDIT.LOG`、`..`、盘符路径及保留设备名（`CON`/`NUL`/`COM1` 等）一律拒绝。
+
+### 菜单自动调试
+
+本功能基于 `usbip-coldboot-20261226` 分支的 DevTool。实际执行前，先在相机上开启开发者模式，停在普通菜单列表页，避开设置编辑和确认框。运行期间不要同时操作相机。
+
+```powershell
+# 默认只检查整条路径，不打开 USB
+python -B host/fenestra_devtools.py menu-debug goto:fenestra goto:video goto:fenestra
+
+# 只读检查当前是否在扩展功能第 0 行
+python -B host/fenestra_devtools.py menu-debug expect:fenestra:0 --execute
+
+# 跳到扩展功能，要求起始光标在第 0 行，下移到第 1 行再返回第 0 行
+python -B host/fenestra_devtools.py menu-debug goto:fenestra:0 down:1 up:0 --execute
+```
+
+每次 1 到 64 步。`goto:页[:行]` 跳页，`expect:页[:行]` 只检查当前状态。`up:行` 和 `down:行` 各按一次，数字是预期的零基行号，页面须保持不变。可用 `setup`、`fenestra`、`photo`、`video`、`focus`、`system`、`assist`、`debug` 或 Port 白名单页号（690、0x7000 至 0x7018）。实际可达页随版本和插件变化。
+
+执行要求 FDBG v2 桥已启用并绑定、前像检查通过、菜单已安装且支持 40 字节实时 `UI_STATE`。旧版 32 字节状态可能只回显上次目标页，自动调试会在发出动作前拒绝。每步只发一次动作，随后每 100 ms 回读，轮询窗口 2 秒，单次 USB 传输另计。只发导航和状态请求，不发确认键、触控、配置或卡写入命令。
+
+JSON 中 `dry_run=true` 仅表示预览。`steps` 记录目标、回执、实际状态和耗时。首个失败步骤会中止后续动作并返回退出码 2，参数或连接预检失败返回 1，成功返回 0。断连后先人工核对当前页面，勿直接重放。页面与行号匹配只证明桥的回读结果，屏幕显示仍需另行检查。
 
 ## 3. 已知速度（真机实测参考）
 
