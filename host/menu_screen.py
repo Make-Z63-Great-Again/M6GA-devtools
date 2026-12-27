@@ -1,7 +1,9 @@
 """Read QEMU Z63LIVE1 or an explicitly selected video capture device, locally."""
 import asyncio
 import hashlib
+import io
 import struct
+import sys
 import time
 
 
@@ -56,6 +58,31 @@ def recognize(image, lines):
 
 
 async def _ocr(engine, image):
+    if sys.platform == "darwin":
+        from Foundation import NSData, NSDictionary
+        from Vision import VNImageRequestHandler
+
+        # Leave the tab icons and the top-right help glyph out of the text region.
+        left = image.width // 10
+        region = image.crop((left, 0, image.width - left, image.height))
+        buffer = io.BytesIO()
+        region.save(buffer, format="PNG")
+        data = NSData.dataWithBytes_length_(buffer.getvalue(), buffer.tell())
+        handler = VNImageRequestHandler.alloc().initWithData_options_(data, NSDictionary.dictionary())
+        ok, error = handler.performRequests_error_([engine], None)
+        if not ok:
+            raise RuntimeError(f"Vision OCR failed: {error}")
+        lines = []
+        for item in engine.results():
+            candidates = item.topCandidates_(1)
+            if not candidates:
+                continue
+            rect = item.boundingBox()
+            y = (1 - rect.origin.y - rect.size.height / 2) * region.height
+            x = left + rect.origin.x * region.width
+            lines.append((y, x, "".join(candidates[0].string().split())))
+        return lines
+
     from winrt.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
     from winrt.windows.storage.streams import DataWriter
 
@@ -80,14 +107,21 @@ async def _ocr(engine, image):
 class MenuScreen:
     def __init__(self, args):
         try:
-            from winrt.windows.globalization import Language
-            from winrt.windows.media.ocr import OcrEngine
             from PIL import Image
+            if sys.platform == "darwin":
+                from Vision import VNRecognizeTextRequest
+                self.engine = VNRecognizeTextRequest.new()
+                self.engine.setRecognitionLanguages_(["zh-Hans", "en-US"])
+                self.engine.setUsesLanguageCorrection_(False)
+            else:
+                from winrt.windows.globalization import Language
+                from winrt.windows.media.ocr import OcrEngine
+                self.engine = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
+                if not self.engine:
+                    raise RuntimeError("Windows Simplified Chinese OCR language pack required")
         except ImportError as exc:
-            raise RuntimeError("menu screenshots require Pillow and Windows OCR bindings") from exc
-        self.engine = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
-        if not self.engine:
-            raise RuntimeError("Windows Simplified Chinese OCR language pack required")
+            backend = "pyobjc-framework-Vision" if sys.platform == "darwin" else "Windows OCR bindings"
+            raise RuntimeError(f"menu screenshots require Pillow and {backend}") from exc
         self.scanout, self.device, self.directory = args.scanout, args.capture_device, args.shots
         # Check the image source and OCR before allowing the first key.
         image, _ = self.frame()

@@ -17,6 +17,7 @@ import zlib
 from ptp_client import Client, PtpError
 from z63_debug_cli import (
     BRIDGE_OPERATION, DebugBridgeClient, DebugBridgeError,
+    _connection_hint,
     FS_CHUNK, FS_MAX_FILE_BYTES, FS_MAX_TOTAL_BYTES,
     parse_ui_page, validate_card_name, validate_card_read_path,
 )
@@ -945,6 +946,8 @@ def main(argv=None):
         error = {"type": type(exc).__name__, "message": str(exc)}
         if isinstance(exc, (DebugBridgeError, PtpError)):
             error["status"] = exc.status if hasattr(exc, "status") else exc.code
+            if isinstance(exc, PtpError) and exc.code == 0x2005:
+                error["hint"] = _connection_hint(exc)
         document = {"ok": False, "command": args.command, "error": error,
                     "flash_write_enabled": False, "nvm_write_enabled": False,
                     "firmware_write_enabled": False,

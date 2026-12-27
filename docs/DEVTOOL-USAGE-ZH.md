@@ -7,7 +7,7 @@
 1. 相机开机并进入 **扩展功能 > 系统**，手动开启 **开发者模式 / USB Debug**（每次重启默认关闭）。
 2. 如需通过 `card-put`、`card-delete`、`card-rollback` 写卡，须在相机端同步开启写卡开关（feature id `31`，默认关闭，电脑端无法远程开启）。
 3. 用 USB 数据线直连电脑，一次只连接一台相机，并关闭会抢占 PTP 接口的软件（如相册导入、厂商联机工具）。
-4. 先跑只读通道诊断，确认识别到的后端（`selected_backend` 为 `wpd` 或 `winusb`）：
+4. 先跑只读通道诊断，确认 `selected_backend` 为 Windows 的 `wpd`、`winusb` 或 Linux / macOS 的 `pyusb`。
 
 ```powershell
 # PowerShell（默认输出 JSON）
@@ -16,7 +16,17 @@ python -B host\z63_debug_cli.py status --json
 ```
 
 - Windows 若安装原厂/系统 MTP 驱动，优先走 **WPD** 通道；若绑定了 WinUSB 驱动（WPD 枚举不到 Nikon 接口），会自动回退到 **WinUSB** 通道，无需手动切换。
-- Linux / macOS 走 `ptp_usb.py`（PyUSB/libusb）；如需卸载内核驱动，可加 `--detach-kernel-driver`。
+- Linux / macOS 安装系统库 libusb 和 Python 包 PyUSB。以下两个主机检查只枚举接口，不占用 PTP 会话。`ready=true` 说明检测到 PTP 接口，实际连接和调试权限分别用 `status`、`fenestra_devtools.py doctor` 核实。部分 Port 只提供模块总数，若 `modules` 返回不支持，可从 `status` 读取计数。
+
+```sh
+# macOS，以下 python3 使用同一个虚拟环境
+brew install libusb
+python3 -m pip install pyusb
+python3 -B host/z63_debug_cli.py diagnose --json
+python3 -B host/z63_debug_cli.py doctor --json
+```
+
+若 USB 诊断成功，但握手返回 `PTP response 0x2005`，相机不支持当前请求。先确认本次启动已加载 Fenestra 并提供 FXP2，再检查开发者模式。不要重放菜单动作。
 
 ## 2. 常用命令
 
@@ -62,7 +72,11 @@ JSON 中 `dry_run=true` 仅表示预览。`steps` 记录目标、回执、实际
 
 ### 自动截图和中文识别
 
-只在指定画面来源、全新的 `--shots` 目录和 `--execute` 时采集。在 Windows 安装简体中文 OCR 语言包，并给运行 DevTool 的 Python 安装以下可选依赖。普通菜单调试无需安装。
+只在指定画面来源、全新的 `--shots` 目录和 `--execute` 时采集。普通菜单调试无需 OCR 依赖。
+
+macOS 使用本机 Apple Vision。安装 `python3 -m pip install Pillow pyobjc-framework-Vision` 后即可使用下方截图命令。终端中用 `python3` 并将多行命令合成一行。使用 HDMI 采集卡时还需授予运行终端摄像头权限。
+
+Windows 安装简体中文 OCR 语言包，并给运行 DevTool 的 Python 安装以下可选依赖。
 
 ```powershell
 python -m pip install Pillow winrt-Windows.Media.Ocr winrt-Windows.Globalization winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams

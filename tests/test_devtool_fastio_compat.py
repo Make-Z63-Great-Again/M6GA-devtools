@@ -688,7 +688,7 @@ class DevtoolFastIoCompatTests(unittest.TestCase):
 
             # diagnose picks winusb when wpd is not ready
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
+            with mock.patch.object(sys, "platform", "win32"), contextlib.redirect_stdout(out):
                 code = cli.main(["diagnose", "--json"])
             self.assertEqual(code, 0)
             diag = json.loads(out.getvalue())
