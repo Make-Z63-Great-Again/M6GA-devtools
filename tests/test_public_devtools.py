@@ -118,7 +118,7 @@ class PublicDevtoolsTests(unittest.TestCase):
             bridge.next_request = 0
             def echo(version, operation, request_id, arg0, address, arg1, data):
                 reply = b"FDBR" + struct.pack("<HHIIIIII", version, operation, request_id,
-                                             0, 24, 1, 0, 0) + bytes(24)
+                                             0, 24, 1, 0, 0) + struct.pack("<6I", arg0, 1, 0, 1, 0, 0)
                 return (reply,) + struct.unpack_from("<4sHHIIIIII", reply)
             exchange.side_effect = echo
             for feature_id in (24, 31, 35, 36, 37, 38):

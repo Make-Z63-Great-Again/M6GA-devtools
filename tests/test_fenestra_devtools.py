@@ -464,19 +464,20 @@ class CardFsHostTests(unittest.TestCase):
 
 class MenuDebugTests(unittest.TestCase):
     status = struct.pack("<14I", 2, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1)
+    dev_gate = struct.pack("<6I", 24, 1, 1, 1, 0, 0)
 
     @staticmethod
     def state(page=690, row=0, flags=13, current=1):
         return struct.pack("<8IQ", page, row, 51, 1, 3, flags, 1, 2, current)
 
-    def run_menu(self, steps, *replies):
+    def run_menu(self, steps, *replies, command="menu-debug"):
         bridge = cli.DebugBridgeClient(Client(None))
         bridge._request = unittest.mock.Mock(side_effect=[
             (data, 0) if isinstance(data, bytes) else data for data in (self.status, *replies)])
         output = io.StringIO()
         with unittest.mock.patch.object(devtools, "open_session", FakeSession(bridge).open), \
                 contextlib.redirect_stdout(output):
-            code = devtools.main(["menu-debug", *steps.split(), "--execute"])
+            code = devtools.main([command, *steps.split(), "--execute"])
         self.calls = [(call.args[0], call.kwargs.get("arg0")) for call in bridge._request.call_args_list]
         return code, json.loads(output.getvalue())
 
@@ -487,11 +488,76 @@ class MenuDebugTests(unittest.TestCase):
             doc = json.loads(out.getvalue())
             self.assertTrue(doc["dry_run"] and doc["command_is_read_only"])
             self.assertEqual(doc["plan"][1]["page_id"], 0x7011)
-            for steps in (["down:1"], ["goto:setup", "ok"], ["goto:0x7019"],
+            for steps in (["down:1"], ["goto:setup", "ok"], ["goto:0x701a"],
                           ["goto:setup", "up:-1"], ["goto:setup"] * 65):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(devtools.main(["menu-debug", *steps, "--execute"]), 1)
             connect.assert_not_called()
+
+    def test_open_catalog_and_preview_are_offline_and_bounded(self):
+        with unittest.mock.patch.object(devtools, "open_session") as connect:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(devtools.main(["menu-open", "--list"]), 0)
+            pages = json.loads(out.getvalue())["pages"]
+            self.assertEqual({p["name"]: p["page_id"] for p in pages}, {
+                "setup": 690, "fenestra": 0x7000, "apps": 0x7001, "photo": 0x7010,
+                "video": 0x7011, "focus": 0x7012, "system": 0x7013, "about": 0x7016,
+                "assist": 0x7017, "other": 0x7019})
+            for page in pages:
+                for target in (page["name"].upper(), page["title"]):
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(devtools.main(["menu-open", target]), 0)
+                    doc = json.loads(out.getvalue())
+                    self.assertTrue(doc["dry_run"] and doc["command_is_read_only"])
+                    self.assertEqual([(s["action"], s["page_id"]) for s in doc["plan"]],
+                                     [("goto", page["page_id"])])
+            for target in ("ok", "screen", "video:2", "0x7014", "0x7015", "0x701a", "nraw", "--list"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(devtools.main(["menu-open", target, "--execute"]), 1)
+            connect.assert_not_called()
+
+    def test_open_uses_one_native_goto_without_key_or_tap_capability(self):
+        page = 0x7011
+        # The WLM toggle is off, Port developer mode is on.
+        self.status = struct.pack("<14I", 2, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1)
+        code, doc = self.run_menu("视频功能", self.state(flags=5), self.dev_gate,
+                                  struct.pack("<3I", page, 1, 1), self.state(flags=5),
+                                  self.state(page, 3, flags=5), command="menu-open")
+        self.assertEqual(code, 0, doc)
+        self.assertFalse(doc["command_is_read_only"])
+        self.assertEqual(doc["steps"][0]["actual"]["selected_row"], 3)
+        self.assertEqual(self.calls, [(cli.STATUS, None), (cli.UI_STATE, None), (cli.GATE_GET, 24),
+                                      (cli.UI_GOTO, page), (cli.UI_STATE, None), (cli.UI_STATE, None)])
+
+    def test_open_requires_live_state_and_confirmed_developer_gate(self):
+        for state in (self.state(current=0), self.state(flags=9), self.state()[:28] + bytes(4)):
+            code, doc = self.run_menu("about", state, command="menu-open")
+            self.assertEqual(code, 1, doc)
+            self.assertEqual(self.calls, [(cli.STATUS, None), (cli.UI_STATE, None)])
+        for gate in ((24, 1, 0), (24, 0, 1), (31, 1, 1), (24, 1, 2)):
+            code, doc = self.run_menu("photo", self.state(), struct.pack("<6I", *gate, 1, 0, 0),
+                                      command="menu-open")
+            self.assertEqual(code, 1, doc)
+            self.assertEqual(self.calls, [(cli.STATUS, None), (cli.UI_STATE, None), (cli.GATE_GET, 24)])
+
+    def test_open_same_page_is_read_only_and_rejection_never_falls_back(self):
+        code, doc = self.run_menu("system", self.state(0x7013), command="menu-open")
+        self.assertEqual(code, 0, doc)
+        self.assertTrue(doc["command_is_read_only"] and doc["steps"][0]["already_there"])
+        self.assertEqual(self.calls, [(cli.STATUS, None), (cli.UI_STATE, None)])
+        code, doc = self.run_menu("其他功能", self.state(), self.dev_gate, cli.DebugBridgeError(5, cli.UI_GOTO),
+                                  command="menu-open")
+        self.assertEqual(code, 2, doc)
+        self.assertEqual(self.calls, [(cli.STATUS, None), (cli.UI_STATE, None), (cli.GATE_GET, 24),
+                                      (cli.UI_GOTO, 0x7019)])
+
+    def test_open_ack_without_transition_never_replays(self):
+        with unittest.mock.patch.object(devtools.time, "monotonic", side_effect=[0, 0, 3, 3]):
+            code, doc = self.run_menu("video", self.state(), self.dev_gate,
+                                      struct.pack("<3I", 0x7011, 1, 1), self.state(), command="menu-open")
+        self.assertEqual(code, 2, doc)
+        self.assertEqual(doc["steps"][0]["error"]["type"], "TimeoutError")
+        self.assertEqual(self.calls.count((cli.UI_GOTO, 0x7011)), 1)
 
     def test_live_navigation_polls_only_reads_and_checks_cursor(self):
         page = 0x7000

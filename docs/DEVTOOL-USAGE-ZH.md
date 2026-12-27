@@ -49,9 +49,26 @@ python3 -B host/z63_debug_cli.py doctor --json
 
 > 写入范围限制：`card-put` / `card-delete` 仅允许 `A:\FENESTRA\` 根目录及 `FONTS`、`PORTS`、`SND`、`PLUGINS` 子目录下的白名单扩展名（`.cfg/.txt/.log/.bin/.wlm/.hif/.jsn/.json/.nor/.0/.1/.wav`），ASCII 路径 `< 48` 字节；`BACKUP/`、`AUDIT.LOG`、`..`、盘符路径及保留设备名（`CON`/`NUL`/`COM1` 等）一律拒绝。
 
+### 按名称直达菜单
+
+先在相机上开启 USB 调试和开发者模式，停在普通菜单列表页，避开设置编辑和确认框。执行期间不要同时操作相机。
+
+```powershell
+# 离线查看可用名称和页号，省略 --execute 只预览
+python -B host/fenestra_devtools.py menu-open --list
+python -B host/fenestra_devtools.py menu-open video
+
+# 直接进入视频功能，英文名 video 也可用
+python -B host/fenestra_devtools.py menu-open 视频功能 --execute
+```
+
+清单列出 DevTool 认识的独立页面，实际支持取决于 Port 版本。新版调试项在 `system`（系统设置）中，部分旧版不支持 `other`（其他功能）。带空格的名称请加引号，如 `"关于 Fenestra"`。需要父菜单上下文的插件子页和编辑框不支持直达。
+
+`menu-open` 先检查 FDBG v2、桥绑定、前像和 40 字节实时 `UI_STATE`。已在目标页时返回 `already_there=true`，保留当前光标。切页前通过 `GATE_GET(24)` 确认总开关和开发者模式，插件自己的 `status.enabled` 不能证明这项权限。只发一次 `UI_GOTO`，随后只读回查，页号匹配才成功。拒绝、超时或断连后停止，不补发按键或触控。要核对屏幕文字，可配合下文截图参数和 `--check 1:title=视频功能`。
+
 ### 菜单自动调试
 
-本功能基于 `usbip-coldboot-20261226` 分支的 DevTool。实际执行前，先在相机上开启开发者模式，停在普通菜单列表页，避开设置编辑和确认框。运行期间不要同时操作相机。
+`menu-debug` 用于多步调试，执行前同样要停在普通菜单列表页，另需调试桥插件已启用。
 
 ```powershell
 # 默认只检查整条路径，不打开 USB
@@ -64,7 +81,7 @@ python -B host/fenestra_devtools.py menu-debug expect:fenestra:0 --execute
 python -B host/fenestra_devtools.py menu-debug goto:fenestra:0 down:1 up:0 --execute
 ```
 
-每次 1 到 64 步。`goto:页[:行]` 跳页，`expect:页[:行]` 只检查当前状态。`up:行` 和 `down:行` 各按一次，数字是预期的零基行号，页面须保持不变。可用 `setup`、`fenestra`、`photo`、`video`、`focus`、`system`、`assist`、`debug` 或 Port 白名单页号（690、0x7000 至 0x7018）。实际可达页随版本和插件变化。
+每次 1 到 64 步。`goto:页[:行]` 跳页，`expect:页[:行]` 只检查当前状态。`up:行` 和 `down:行` 各按一次，数字是预期的零基行号，页面须保持不变。可用 `menu-open --list` 的名称或页号（690、0x7000 至 0x7019）。旧版 `debug` 页在新版会重定向到 `system`，请直接使用 `goto:system` 以匹配实际页号。
 
 执行要求 FDBG v2 桥已启用并绑定、前像检查通过、菜单已安装且支持 40 字节实时 `UI_STATE`。旧版 32 字节状态可能只回显上次目标页，自动调试会在发出动作前拒绝。每步只发一次动作，随后每 100 ms 回读，轮询窗口 2 秒，单次 USB 传输另计。只发导航和状态请求，不发确认键、触控、配置或卡写入命令。
 
