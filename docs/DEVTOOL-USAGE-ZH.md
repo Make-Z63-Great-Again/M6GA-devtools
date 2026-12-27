@@ -60,6 +60,26 @@ python -B host/fenestra_devtools.py menu-debug goto:fenestra:0 down:1 up:0 --exe
 
 JSON 中 `dry_run=true` 仅表示预览。`steps` 记录目标、回执、实际状态和耗时。首个失败步骤会中止后续动作并返回退出码 2，参数或连接预检失败返回 1，成功返回 0。断连后先人工核对当前页面，勿直接重放。页面与行号匹配只证明桥的回读结果，屏幕显示仍需另行检查。
 
+### 自动截图和中文识别
+
+只在指定画面来源、全新的 `--shots` 目录和 `--execute` 时采集。在 Windows 安装简体中文 OCR 语言包，并给运行 DevTool 的 Python 安装以下可选依赖。普通菜单调试无需安装。
+
+```powershell
+python -m pip install Pillow winrt-Windows.Media.Ocr winrt-Windows.Globalization winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams
+
+# QEMU 启动时在 nikon-z63 的 -machine 参数中添加 scanout-live=live.bin
+# 独立读取 LCD，不开 PTP，不按键。即使没有 FDBG 也能检查画面
+python -B host/fenestra_devtools.py menu-debug screen --scanout live.bin --shots out/screen-01 --check 1:title=扩展功能 --execute
+
+# 支持实时菜单回读的 FDBG 设备可在每步检查画面。USB/IP 和 live.bin 必须来自同一台虚拟机
+python -B host/fenestra_devtools.py --usbip HOST:PORT menu-debug expect:fenestra:0 down:1 up:0 --scanout live.bin --shots out/menu-01 `
+  --check 1:title=扩展功能 --check 1:selected=照片功能 --check 2:selected=视频功能 --check 3:selected=照片功能 --execute
+```
+
+真机画面需要独立的视频源。连接输出菜单画面的 HDMI 采集卡，安装 `opencv-python-headless`，将 `--scanout live.bin` 换成 `--capture-device N`（已确认的采集卡编号），使用本机 USB 时去掉 `--usbip HOST:PORT`。先用 `screen` 核对来源。FDBG 不传整屏图像，工具不会自动选摄像头。采集卡须输出完整菜单，黑边、缩放、非黄色主题或其他语言可能影响识别。
+
+每步在电脑上保存完整 PNG，JSON 的 `screen` 字段记录文件名、SHA-256、分辨率、OCR 文本、标题、黄色高亮区和选中项。识别在本机进行。`--check` 步号从 1 开始，`title` 和 `selected` 忽略空白后精确匹配。未指定文字断言时只记录识别结果。屏幕未匹配时最多轮询约 3 秒，保留最后一帧并停止，退出码 2。控制步骤需要画面变化时也会校验 QEMU 帧序号。独立 `screen` 只读文件最后一帧，不能证明模拟器仍在运行。
+
 ## 3. 已知速度（真机实测参考）
 
 受限于 FDBG v2 单帧块大小（512 B）与逐块往返校验，当前真机参考耗时如下：

@@ -31,6 +31,7 @@ FILES = (
     "host/fenestra_card_ptp.py",
     "host/fenestra_devtools.py",
     "host/linux_debug.py",
+    "host/menu_screen.py",
     "host/platform_profiles.py",
     "host/ptp_client.py",
     "host/ptp_contract.py",

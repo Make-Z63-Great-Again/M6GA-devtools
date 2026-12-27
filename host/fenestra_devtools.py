@@ -542,12 +542,44 @@ def _menu_snapshot(bridge, required):
 
 
 def command_menu_debug(args):
-    plan = _menu_plan(args.steps)
+    screen_only = args.steps == ["screen"]
+    plan = [{"action": "screen"}] if screen_only else _menu_plan(args.steps)
+    source = args.scanout is not None or args.capture_device is not None
+    if source != bool(args.shots) or (screen_only or args.check) and not source:
+        raise ValueError("use --shots NEW_DIR with --scanout FILE or --capture-device INDEX")
+    if args.capture_device is not None and args.capture_device < 0:
+        raise ValueError("capture device must be a non-negative index")
+    for spec in args.check:
+        number, _, condition = spec.partition(":")
+        field, _, expected = condition.partition("=")
+        expected = "".join(expected.split())
+        if not 1 <= int(number) <= len(plan) or field not in ("title", "selected") or not expected:
+            raise ValueError("--check requires STEP:title=TEXT or STEP:selected=TEXT")
+        checks = plan[int(number) - 1].setdefault("checks", {})
+        if field in checks:
+            raise ValueError("duplicate screen check")
+        checks[field] = expected
     actions = {step["action"] for step in plan}
     report = {"ok": False, "dry_run": not args.execute, "plan": plan, "steps": [],
-              "command_is_read_only": not args.execute or actions == {"expect"}}
+              "command_is_read_only": not args.execute or screen_only or actions == {"expect"}}
+    if source:
+        report["screen_source"] = "qemu-scanout" if args.scanout else "capture-device"
+        report["shots"] = str(args.shots)
     if not args.execute:
         report["ok"] = True
+        return report
+    screen = None
+    if source:
+        from menu_screen import MenuScreen
+        screen = MenuScreen(args)
+    if screen_only:
+        result = {"step": 1, **plan[0], "ok": False}
+        report["steps"].append(result)
+        try:
+            screen.capture(result, result.get("checks", {}))
+            result["ok"] = report["ok"] = True
+        except (RuntimeError, ValueError, OSError) as exc:
+            result["error"] = {"type": type(exc).__name__, "message": str(exc)}
         return report
     with open_session(args) as (_, _, bridge, _):
         status = _status_document(bridge)
@@ -566,6 +598,16 @@ def command_menu_debug(args):
             report["steps"].append(result)
             start = time.monotonic()
             try:
+                previous = None
+                # OCR can take seconds. Never send the next key to a different selection.
+                if screen and index > 1 and action != "expect":
+                    current = _menu_snapshot(bridge, required)
+                    if any(current[k] != state[k] for k in ("page_id", "selected_row")):
+                        result["actual"] = current
+                        raise RuntimeError("menu changed during screen capture")
+                if screen and args.scanout and (action in ("up", "down") or
+                                               action == "goto" and state["page_id"] != page):
+                    previous = screen.frame()[1]["sequence"]
                 if action == "goto":
                     ack = result["ack"] = bridge.ui_goto(page)
                     if not ack["accepted"] or not ack["preimage_ok"]:
@@ -579,15 +621,22 @@ def command_menu_debug(args):
                 while True:
                     state = result["actual"] = _menu_snapshot(bridge, required)
                     if state["page_id"] == page and (row is None or state["selected_row"] == row):
-                        result["ok"] = True
                         break
                     if action != "goto" and state["page_id"] != page:
                         raise RuntimeError("unexpected menu page")
                     if time.monotonic() >= deadline:
                         raise TimeoutError("menu did not reach expected page/row")
                     time.sleep(0.1)
+                if screen:
+                    screen.capture(result, step.get("checks", {}), previous)
+                result["ok"] = True
             except (RuntimeError, ValueError, OSError) as exc:
                 result["error"] = {"type": type(exc).__name__, "message": str(exc)}
+                if screen and "screen" not in result:
+                    try:
+                        screen.capture(result, {})
+                    except (RuntimeError, ValueError, OSError) as capture_error:
+                        result["screen_error"] = str(capture_error)
                 return report
             finally:
                 result["elapsed_ms"] = round((time.monotonic() - start) * 1000)
@@ -843,7 +892,12 @@ def build_parser():
     menu = sub.add_parser("menu-debug", allow_abbrev=False,
                           help="preview or run controlled menu navigation with live assertions")
     menu.add_argument("steps", nargs="+", metavar="STEP",
-                      help="goto:PAGE[:ROW], expect:PAGE[:ROW], up:ROW or down:ROW (zero-based)")
+                      help="goto:PAGE[:ROW], expect:PAGE[:ROW], up:ROW, down:ROW or standalone screen")
+    source = menu.add_mutually_exclusive_group()
+    source.add_argument("--scanout", type=Path, help="QEMU Z63LIVE1 LCD file")
+    source.add_argument("--capture-device", type=int, help="explicit HDMI/USB video capture index")
+    menu.add_argument("--shots", type=Path, help="new local folder for per-step PNGs and OCR")
+    menu.add_argument("--check", action="append", default=[], help="STEP:title=TEXT or STEP:selected=TEXT")
     menu.add_argument("--execute", action="store_true", help="connect and run (default: offline preview)")
 
     deploy = sub.add_parser("deploy", help="guarded multi-file deploy with backup and rollback state")

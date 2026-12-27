@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "host"))
 
 import fenestra_devtools as devtools
+import menu_screen
 from fenestra_card_ptp import (
     CardPtpError, StandardCardReader, parse_object_info, parse_ptp_string,
     parse_storage_info, safe_output_path,
@@ -535,6 +536,59 @@ class MenuDebugTests(unittest.TestCase):
         self.assertEqual(code, 0, doc)
         self.assertTrue(doc["command_is_read_only"])
         self.assertEqual({op for op, arg in self.calls}, {cli.STATUS, cli.UI_STATE})
+
+    def test_screen_preview_and_invalid_checks_never_open_device(self):
+        args = ["menu-debug", "screen", "--shots", "unused", "--scanout", "test.live"]
+        with unittest.mock.patch.object(devtools, "open_session") as connect, \
+                unittest.mock.patch.object(menu_screen, "MenuScreen") as screen, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(devtools.main(args + ["--check", "1:title=扩展功能"]), 0)
+            for spec in ("0:title=x", "2:selected=x", "1:bad=x", "1:title= "):
+                self.assertEqual(devtools.main(args + ["--execute", "--check", spec]), 1)
+            self.assertEqual(devtools.main(["menu-debug", "screen", "--execute"]), 1)
+            screen.assert_not_called()
+            connect.assert_not_called()
+
+    def test_scanout_rejects_torn_truncated_and_oversized_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            live = Path(directory) / "live.bin"
+            header = struct.pack("<8sIIQIIQ", b"Z63LIVE1", 4096, 8, 2, 2, 1, 5).ljust(4096, bytes(1))
+            live.write_bytes(header + bytes(8))
+            self.assertEqual(menu_screen.read_scanout(live), ((2, 1), bytes(8), {"sequence": 2, "frames": 5}))
+            for bad in (header[:20], header + bytes(7), header[:24] + struct.pack("<I", 3) + header[28:]):
+                live.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    menu_screen.read_scanout(live)
+            live.write_bytes(header[:16] + struct.pack("<Q", 3) + header[24:] + bytes(8))
+            with unittest.mock.patch.object(menu_screen.time, "sleep"), self.assertRaises(TimeoutError):
+                menu_screen.read_scanout(live)
+
+    def test_screen_highlight_and_ocr_disagreement_stop_next_key(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("optional Pillow not installed")
+        image = Image.new("RGB", (320, 200))
+        image.paste((252, 210, 10), (40, 25, 310, 45))
+        lines = [(10, 10, "icon"), (10, 105, "扩展功能"), (35, 42, "照片功能"), (58, 42, "视频功能")]
+        screen = menu_screen.MenuScreen.__new__(menu_screen.MenuScreen)
+        screen.engine = None
+        screen.frame = lambda: (image, {"sequence": 2})
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(menu_screen, "MenuScreen", return_value=screen), \
+                unittest.mock.patch.object(menu_screen, "_ocr", return_value=lines), \
+                unittest.mock.patch.object(menu_screen, "time") as timer:
+            screen.directory = Path(directory)
+            timer.monotonic.side_effect = [0, 4]
+            code, doc = self.run_menu("expect:setup down:1 --scanout x --shots y --check 1:selected=视频功能",
+                                      self.state(), self.state())
+            self.assertEqual(code, 2, doc)
+            self.assertEqual(len(doc["steps"]), 1)
+            evidence = doc["steps"][0]["screen"]
+            self.assertEqual((evidence["title"], evidence["selected"]), ("扩展功能", "照片功能"))
+            png = (screen.directory / evidence["png"]).read_bytes()
+            self.assertEqual(evidence["sha256"], hashlib.sha256(png).hexdigest())
+            self.assertNotIn((cli.REMOTE_KEY, 2), self.calls)
 
     def test_reject_incorrect_ack_lost_reply_and_wrong_page_without_retry(self):
         for replies in ((struct.pack("<2I", 2, 16),), (TimeoutError("lost"),),
