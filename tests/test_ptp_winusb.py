@@ -163,6 +163,8 @@ class FakeDevice:
                 self.queue(_container(3, 0x2001, tid))
             elif code == 0x95e0:
                 self._queue_read(code, tid, self.vendor_data)
+            elif hasattr(self, "standard_data"):
+                self._queue_read(code, tid, self.standard_data)
             elif code == 0x95e2:
                 data = self._fxp_reply() if self.response_code == 0x2001 else b""
                 self._queue_read(code, tid, data)
@@ -425,6 +427,35 @@ class EnumerationTests(WinUsbFixture):
 class TransportSelectionTests(WinUsbFixture):
     """Windows picks WinUSB only when WPD exposes zero Nikon interfaces."""
 
+    def test_empty_enumeration_is_distinct_from_wrong_target(self):
+        import ptp_transport, ptp_usb, ptp_wpd
+        from ptp_contract import NoUsbDevice
+        from unittest import mock
+        with mock.patch.object(ptp_wpd, 'enumerate_wpd_interfaces', return_value=[]), \
+                mock.patch.object(ptp_wpd, 'WpdPtp') as wpd:
+            self.assertEqual(ptp_transport._wpd_interface_paths(), [])
+            wpd.assert_not_called()
+        wpd = ptp_wpd.WpdPtp.__new__(ptp_wpd.WpdPtp)
+        wpd.serial = wpd.device_index = None
+        with mock.patch.object(ptp_wpd, 'enumerate_wpd_interfaces', return_value=[]), self.assertRaises(NoUsbDevice):
+            wpd.__enter__()
+        for select in [winusb.WinUsbPtp.select_match, ptp_usb.UsbPtp()._select_device]:
+            with self.assertRaises(NoUsbDevice):
+                select([])
+            with self.assertRaises(RuntimeError) as err:
+                select(['first', 'second'])
+            self.assertNotIsInstance(err.exception, NoUsbDevice)
+
+    def test_pyusb_coalesced_packets_survive_buffer_release(self):
+        import ptp_usb
+        transport = ptp_usb.UsbPtp()
+        transport.buffer.extend(struct.pack('<IHHI', 15, 2, 0x1001, 1) + b'abc' +
+                                struct.pack('<IHHI', 12, 3, 0x2001, 1))
+        data = transport._container(1, 3, 0)
+        self.assertEqual(transport._container(1, 0, 0), (3, 0x2001, b''))
+        self.assertEqual(data, (2, 0x1001, b'abc'))
+        self.assertFalse(transport.buffer)
+
     def _select(self, wpd_paths):
         import ptp_transport
         from unittest import mock
@@ -568,6 +599,42 @@ class WinUsbProtocolTests(WinUsbFixture):
         with self.assertRaises(RuntimeError):
             self.transport(read_chunk=512).__enter__()
         self.assertEqual(self.device.command_opcodes(), [])
+
+    def test_standard_read_whitelist_reaches_exchange(self):
+        from fenestra_card_ptp import STANDARD_READ_OPS, MAX_STANDARD_OBJECT
+        self.device.standard_data = b"\x01\x00\x00\x00"
+        with self.transport(read_chunk=512) as transport:
+            for opcode in (0x1004, 0x1009, 0x101b):
+                self.assertEqual(transport.standard(opcode, (), maximum=64),
+                                 b"\x01\x00\x00\x00")
+            self.assertEqual(transport.standard(0x1007, (1, 2, 3, 4, 5), maximum=256).hex(),
+                             "01000000")
+            self.assertEqual(transport.standard(0x1008, maximum=MAX_STANDARD_OBJECT),
+                             b"\x01\x00\x00\x00")
+            with self.assertRaises(ValueError):
+                transport.standard(0x100f)  # DeleteObject: not a bounded read
+            with self.assertRaises(ValueError):
+                transport.standard(0x1001)  # GetDeviceInfo is not a read op
+            with self.assertRaises(ValueError):
+                transport.standard(0x1004, (), payload=b"x")
+            with self.assertRaises(ValueError):
+                transport.standard(0x1004, (), maximum=0)
+            with self.assertRaises(ValueError):
+                transport.standard(0x1004, (), maximum=MAX_STANDARD_OBJECT + 1)
+            with self.assertRaises(ValueError):
+                transport.standard(0x1004, (1,) * 6)
+            with self.assertRaises(ValueError):
+                transport.standard(0x1004, (-1,))
+            with self.assertRaises(ValueError):
+                transport.standard(0x1004, (1 << 32,))
+            with self.assertRaises(ValueError):
+                transport.standard(0x1004, (True,))
+            with self.assertRaises(ValueError):
+                transport.standard(0x1004, (), maximum=4096.0)
+        self.assertEqual(winusb.STANDARD_OPCODES_EXTENDED,
+                         frozenset(winusb.STANDARD_OPCODES | STANDARD_READ_OPS))
+        self.assertEqual(self.device.command_opcodes()[2:-1], [0x1004, 0x1009, 0x101b, 0x1007, 0x1008])
+        self.assertEqual(self.device.raw_commands[5][3], (1, 2, 3, 4, 5))
 
     def test_no_arbitrary_ptp_or_flash_write_operation(self):
         with self.transport(read_chunk=512) as transport:

@@ -46,6 +46,21 @@ class BootDiagDecodeTests(unittest.TestCase):
         self.assertEqual(result["diag_words"], ["0x00000001", "0x00000002", "0x00000003"])
         self.assertEqual(len(result["raw_hex"]), 152)
 
+    def test_decode_boot_drive_b(self):
+        raw = bytearray(76)
+        struct.pack_into("<I", raw, 0, 4)
+        struct.pack_into("<I", raw, 16, 0x46584442)  # FXD'B' (active slot B:)
+        struct.pack_into("<I", raw, 20, 8)
+        struct.pack_into("<I", raw, 28, 3)
+        struct.pack_into("<I", raw, 48, 1)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "BOOT-DIAG-76.bin"
+            path.write_bytes(raw)
+            result = decode_module.decode(path)
+        self.assertEqual(result["drive"], "B")
+        self.assertEqual(result["phase_name"], "READY")
+        self.assertEqual(result["core_stage_name"], "COMPLETE")
+
     def test_rejects_wrong_length(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "short.bin"

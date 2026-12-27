@@ -16,6 +16,10 @@ PROFILES = {
 }
 
 
+class NoUsbDevice(RuntimeError):
+    """Enumeration found no Nikon device before any session or transaction."""
+
+
 def check_profile(profile):
     if profile not in ('auto', *PROFILES):
         allowed = ', '.join(('auto', *PROFILES))

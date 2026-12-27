@@ -17,23 +17,34 @@ FILES = (
     "docs/fenestra-dev/ARCHITECTURE.md",
     "docs/fenestra-dev/C201-ADDRESS-TABLE.md",
     "docs/fenestra-dev/PLUGIN-GUIDE.md",
+    "docs/fenestra-dev/DEV-LESSONS-AND-PITFALLS.md",
+    "docs/fenestra-dev/DEV-REQUIREMENTS-AND-GATES.md",
+    "docs/fenestra-dev/EMULATOR-TESTING-GUIDE.md",
     "docs/fenestra-dev/DEVTOOLS.md",
     "docs/fenestra-dev/DEVTOOLS-PROVENANCE.md",
     "docs/DEBUG-CLI-QUICKSTART.md",
+    "docs/DEVTOOL-USAGE-ZH.md",
     "docs/FAT32-8DOT3-AUDIT.md",
     "docs/GATE-CFG-SAFETY.md",
     "docs/fxgt2-unified-catalog.md",
     "docs/z63-debug-bridge.md",
     "docs/z63-shutter-card-quickref.md",
     "docs/z63-shutter-sound-tools.md",
+    "host/debug_terminal.py",
+    "host/fenestra_card_ptp.py",
+    "host/fenestra_devtools.py",
+    "host/linux_debug.py",
+    "host/menu_screen.py",
     "host/platform_profiles.py",
     "host/ptp_client.py",
     "host/ptp_contract.py",
     "host/ptp_identity.py",
     "host/ptp_pipe_protocol.py",
     "host/ptp_process.py",
+    "host/ptp_rtos.py",
     "host/ptp_transport.py",
     "host/ptp_usb.py",
+    "host/ptp_usbip.py",
     "host/ptp_wpd.py",
     "host/ptp_winusb.py",
     "host/z63_debug_cli.py",
@@ -42,6 +53,7 @@ FILES = (
     "host/z63_ptp_profile.py",
     "scripts/z63_debug_cli.ps1",
     "scripts/z63_debug_cli.sh",
+    "scripts/fenestra_devtool_selfcheck.ps1",
     "scripts/verify_shutter_card.py",
     "skills/z63-fenestra-debug-bridge/SKILL.md",
     "skills/z63-fenestra-dev/SKILL.md",
@@ -52,11 +64,13 @@ FILES = (
     "tests/fixtures/ui_with_findings.json",
     "tests/test_debug_cli_smoke.py",
     "tests/test_debug_trace_analyzer.py",
+    "tests/test_devtool_fastio_compat.py",
     "tests/test_boot_diag_decode.py",
     "tests/test_check.py",
     "tests/test_check_gate_cfg.py",
     "tests/test_fat32_8dot3_audit.py",
     "tests/test_fenestra_deploy.py",
+    "tests/test_fenestra_devtools.py",
     "tests/test_fenestra_new_wlm.py",
     "tests/test_fenestra_ui_lint.py",
     "tests/test_hif_reader.py",
@@ -108,7 +122,8 @@ public `Z63-Ultra/fenestra-devtools` layout.
 
 - `docs/fenestra-dev/`: C2.01 architecture, address/preimage rules, plugin and
   devtools guides, including stage-6 `[0x41800000, 0x451f8fff]`, `flags=0x3`,
-  native-menu bit 9 and MiSans coverage rules.
+  native-menu bit 9 and MiSans coverage rules, plus lessons/pitfalls,
+  requirements/gates and the 10-stage `qemu-z63` emulator testing guide.
 - `docs/z63-debug-bridge.md`: controlled debug bridge manual and `--json`
   examples, including `diagnose`, `doctor`, `smoke`, `pipeline`, `watch`,
   `tail-log`, `dashboard` and FDBG v1 read-only auto-negotiation fallback.
@@ -186,10 +201,13 @@ camera and reports `selected_backend` (`wpd`, `winusb` or null),
 
 ## Safety boundary
 
-- No Flash, NOR or NAND write/erase is implemented. The wire protocol denies
-  `WRITE_MEMORY`, `FLASH_WRITE/ERASE`, `NOR_WRITE/ERASE` and
-  `NAND_WRITE/ERASE`; CLI commands with those names return exit code 2 before
-  opening USB/PTP.
+- No Flash, NOR or NAND write/erase is implemented. FDBG v2 defines no such
+  opcode: `WRITE_MEMORY(9)` is the only reserved write opcode and is always
+  denied, while opcodes `17..35` are the read-only/controlled FDBG v2
+  extensions (`GATE_*`, `DIAG_*`, `FLAG_CLEAR`, `FS_*`, `UI_*`). The 7 CLI
+  command names in `FORBIDDEN_COMMANDS` (`write-memory`, `flash-write/erase`,
+  `nor-write/erase`, `nand-write/erase`) return exit code 2 before opening
+  USB/PTP; every other subcommand is classified as read-only or controlled.
 - The debug bridge exposes no arbitrary memory write, internal NVM write,
   firmware loading, shell or generic native-call command; plugin and Port
   capability policy is defined separately above.
@@ -200,9 +218,13 @@ camera and reports `selected_backend` (`wpd`, `winusb` or null),
   `menu`, `diagnose`, `watch`, `tail-log`, `dashboard`) are read-only. RAM reads
   are bounded to the C2.01 DDR window and probe each touched 4 KiB page.
 - Controlled mutations are limited to whitelisted remote keys, module runtime
-  pause/resume/health smoke, a 256-byte debug scratch buffer and the card file
-  `A:\\FENESTRA\\GATE.CFG`. They are gated by attachment, preimage checks,
+  pause/resume/health smoke, a 256-byte debug scratch buffer, the card file
+  `A:\\FENESTRA\\GATE.CFG` and, via `host/fenestra_devtools.py`, allow-listed
+  files under `A:\\FENESTRA\\`. They are gated by attachment, preimage checks,
   whitelist and idempotent request IDs.
+- Card writes need the camera-side `Card write` gate (feature id `31`, default
+  off). Host `gate_set` rejects feature ids `>= 24`, so neither card write nor
+  the USB debug bridge (feature id `24`) can be enabled remotely.
 """
 
 

@@ -18,7 +18,8 @@ python -B tools/check_gate_cfg.py -GateSource r5-c4 <path-to-gate-cfg>
 |Round 3 / 4，FXGT2，20 B|用 `round4` 检查。实包为总开、0x01FFFFFF。原位 0–24 仅供逐项核对，升级首测不继承全开。|
 |R5 C4，FXGT2，20 B|用 Python 检查器的 `-GateSource r5-c4` 或 `--source r5-c4`。沿用 Round 4 的 25 位，原隐藏的 bit 16 现为可见的 C4 快门声。该位置位或沿用 FXGT1 会报 `C4_AUTO_ENABLE_RISK`，即使总关也 HOLD。放行条件与统一目录相同。|
 |照片增强版，FXGT2，20 B|指定 `photo`。其位 15、16、17 映射到统一位 20、21、25。旧位 17 在主线是 NLOG_NR。魔数和 CRC 无法区分目录来源。|
-|FXGT3，24 B 或 32 B 未知记录|24 B 仅报告原掩码。未查到正式的 32 B 布局，检查器列出全文件原始置位和可识别的前缀。禁止截断、补零或据此推定功能。|
+|FXGT3，24 B 或 32 B 未知记录|24 B（`<8sIII`：`master_on`、`mask_lo`、`mask_hi`、`crc32`）在 `v0.4.0-alpha.3` 中与 `FXGT4` 共用解码器。未查到正式的 32 B 布局，检查器列出全文件原始置位和可识别的前缀。禁止截断、补零或据此推定功能。|
+|FXGT4，24 B（`v0.4.0-alpha.3`）|`M6GA-Fenestra` `v0.4.0-alpha.3`（`99d60bb3`）写入格式：`<8sIII` 24 B（`master_on`、`mask_lo`、`mask_hi`、`crc32`）。使用 `--source v0.4` 检查；默认位为 `bit 14 (zh_font)` 与 `bit 31 (safe_format)`，开发者模式 `bit 21 (debug_bridge)` 与 `bit 30 (card_write)` 为易失位，编码/解码/启动时强制剥离（标记 `VOLATILE_DEV_STRIPPED`）。新增高位 `32=dehaze`、`33=noiseflt`、`34=burst_c40`。|
 
 ## 放行与回退
 

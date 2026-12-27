@@ -8,7 +8,8 @@ import secrets
 import struct
 import time
 from ptp_client import PtpError
-from ptp_contract import check_profile,device_info,identify,validate_transfer
+from ptp_contract import NoUsbDevice,check_profile,device_info,identify,validate_transfer
+from fenestra_card_ptp import MAX_STANDARD_OBJECT, STANDARD_READ_OPS
 
 HEADER=struct.Struct('<IHHI')
 
@@ -35,7 +36,7 @@ class UsbPtp:
         except Exception:return None
 
     def _select_device(self,matches):
-        if not matches:raise RuntimeError('no Nikon USB device found')
+        if not matches:raise NoUsbDevice('no Nikon USB device found')
         if self.serial is not None:
             wanted=str(self.serial).strip()
             found=[d for d in matches if (self._device_serial(d) or '').strip()==wanted]
@@ -124,7 +125,7 @@ class UsbPtp:
         limit=maximum+12 if kind==2 else 32
         if length<12 or length>limit or kind not in (2,3) or transaction!=tid:
             raise ValueError('PTP container identity/type/length differs')
-        fill(length);payload=bytes(self.buffer[12:length]);del self.buffer[:length]
+        fill(length);payload=bytes(memoryview(self.buffer)[12:length]);del self.buffer[:length]
         if kind==3 and len(payload)%4:raise ValueError('PTP response parameter alignment')
         return kind,code,payload
 
@@ -158,6 +159,18 @@ class UsbPtp:
 
     def read(self,opcode,params,maximum):return self.transfer(opcode,params,None,maximum)
     def write(self,opcode,params,payload):self.transfer(opcode,params,payload,0)
+    def standard(self,opcode,params=(),payload=None,maximum=4096):
+        if opcode not in STANDARD_READ_OPS or payload is not None:
+            raise ValueError('only bounded standard PTP read operations are allowed')
+        if not self.opened or self.tainted:
+            raise RuntimeError('PTP session not open')
+        if type(maximum) is not int or not 1<=maximum<=MAX_STANDARD_OBJECT:
+            raise ValueError('standard PTP read maximum differs')
+        if len(params)>5 or any(type(n) is not int or not 0<=n<1<<32 for n in params):
+            raise ValueError('standard PTP parameters differ')
+        if self.tid==0xfffffffe:raise RuntimeError('PTP transaction IDs exhausted; reopen')
+        self.tid+=1
+        return self._exchange(opcode,tuple(params),None,maximum,self.tid)
     def close(self):
         try:
             if self.opened and not self.tainted:

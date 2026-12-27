@@ -6,9 +6,13 @@
 
 ## 安全边界
 
-- **严禁写 Flash/NOR/NAND。** `WRITE_MEMORY`、`FLASH_WRITE/ERASE`、
-  `NOR_WRITE/ERASE`、`NAND_WRITE/ERASE` 是永久拒绝的 opcode；即使带 payload
-  或伪参数也返回 `denied`，CLI 对同名命令在打开 USB/PTP 前退出码 2。
+- **严禁写 Flash/NOR/NAND。** `WRITE_MEMORY(9)` 是协议里唯一保留的写
+  opcode 编号，永久返回 `denied`，即使带 payload 或伪参数也一样。CLI 对
+  `write-memory`、`flash-write/erase`、`nor-write/erase`、
+  `nand-write/erase` 这 7 个命令名在打开 USB/PTP 前退出码 2（见
+  `FORBIDDEN_COMMANDS`）。FDBG v2 没有为 Flash/NOR/NAND 定义 opcode：
+  编号 `17..35` 已分配给下文的只读/受控扩展，主机侧不存在能发出此类
+  写擦除请求的代码路径。
 - 不提供任意地址写、native call、shell、模块上传、二进制加载或刷机入口。
 - RAM 读取只允许 C2.01 DDR `[0xa00000000, 0xa3fffffff]`，单次 `1..512` 字节；
   每个触及的 4 KiB 页先做翻译检查。MMIO/设备区不在允许范围。
@@ -22,9 +26,12 @@
   只接受 `selftest` 和 `ui-refresh`；模块健康测试只读快照已加载 WLM。
 - WLM 热开关只切换 worker 的 `runtime_enabled` 门，不卸载模块、不改卡文件、
   不加载固件、不按地址调用任意函数。
-- `CONFIG_GET`/`CONFIG_SET` 读取、写入并立即回读卡文件
-  `A:\FENESTRA\GATE.CFG`（magic、`master_on`、CRC32）。它是卡文件，不是
-  内部 NVM/Flash；写入不会静默切换当前运行的 Fenestra 总开关。
+- `CONFIG_GET`/`CONFIG_SET` 只读写 `FxZ63DebugState.config[8]` 这 8 个
+  **易失 RAM 调试槽**，不打开、不校验、不提交任何卡文件；`STATUS`/CLI 输出
+  必须标为 `storage=volatile_ram`、`volatile=true`，不得称为 `GATE.CFG`。
+  真正的持久门控走 `GATE_GET`/`GATE_SET`，由真实 Gate 服务写
+  `A:\FENESTRA\GATE.CFG` 并读回；主机 `GATE_SET` 仍拒绝 feature id `>= 24`。
+  两者都不是内部 NVM/Flash 写入。
 - 同一个非零 `request_id` 携带完全相同的请求时，返回缓存回复，不重复按键、
   切换模块或写卡；同号但内容不同返回 `integrity`。
 - 关闭模块绑定、菜单禁用、模块 panic、PTP 会话变化或关机都会撤销端点。
@@ -40,16 +47,36 @@
 
 USB 复用 Fenestra `FXP2` 厂商操作 `0x95e0..0x95e3`，调试后端操作为 `10`。
 请求固定 32 B 头：`FDBG`、版本 `2`、opcode、非零 request id、arg0、
-address/u64、arg1、reserved=0；仅 `PROBE_WRITE` 可附加最多 64 B payload。
+address/u64、arg1、reserved=0；`PROBE_WRITE` 可附加最多 64 B payload，
+v2 扩展 `FS_*` 可附加最多 512 B，且 `arg1` 必须等于 payload 长度。
 回复为 `FDBR` v2，含 status、length、controlled flag bit 0、trigger 完成序号，
 data 最多 768 B。
 
-可用 opcode：`STATUS(1)`、`REGISTERS(2)`、`READ_MEMORY(3)`、`MODULES(4)`、
+基础 opcode：`STATUS(1)`、`REGISTERS(2)`、`READ_MEMORY(3)`、`MODULES(4)`、
 `LOGS(5)`、`MENU(6)`、`TRIGGER(7)`、`REMOTE_KEY(10)`、
 `REMOTE_TOGGLE(11)`、`REMOTE_TEST(12)`、`CONFIG_GET(13)`、
 `CONFIG_SET(14)`、`PROBE_WRITE(15)`、`PROBE_READ(16)`。
-拒绝 opcode：`WRITE_MEMORY(9)`、`FLASH_WRITE/ERASE(17/18)`、
-`NOR_WRITE/ERASE(19/20)`、`NAND_WRITE/ERASE(21/22)`。
+拒绝 opcode：`WRITE_MEMORY(9)`。
+
+FDBG v2 扩展 opcode（`17..35`，仅 `protocol=2`）：
+
+| opcode | 名称 | 性质 | 主机侧边界 |
+|---|---|---|---|
+| `17` | `GATE_GET` | 只读 | `feature_id` 为 `master` 或 `1..35` |
+| `18` | `GATE_SET` | 受控写 | 只允许 `master` 或 `1..23`，**拒绝 `>= 24`** |
+| `19` / `20` | `DIAG_DUMP` / `DIAG_READ` | 写卡 / 只读 | `DUMP` 在卡上生成 `DIAG.TXT`，需单独批准 |
+| `21` | `FLAG_CLEAR` | 受控写 | 删除异常标记，`flag_clear(backup=True)` 先留 `.BAK` |
+| `22` / `23` | `FS_STAT` / `FS_READ_CHUNK` | 只读 | `A:\FENESTRA\` 整个子树；路径穿越/绝对路径/控制字符/保留名拒绝 |
+| `24`–`27` | `FS_WRITE_BEGIN/CHUNK/COMMIT/ABORT` | **写卡** | 需相机菜单 **「开发者模式」**（合并控制 feature id `24` 与 feature id `31`）已开；仅 `A:\FENESTRA\` 子树，必须 SHA-256 校验 + 原子替换；禁写 `BACKUP/` 与 `AUDIT.LOG` |
+| `28`–`30` | `UI_TAP` / `UI_GOTO` / `UI_STATE` | 注入 / 只读 | `TAP`、`GOTO` 只走白名单页面与按键 |
+| `31`–`35` | `FS_LIST` / `FS_DELETE` / `FS_BACKUPS` / `FS_ROLLBACK` / `FS_AUDIT` | 只读 / 受控写 | `DELETE`、`ROLLBACK` 为受控写，其余只读 |
+
+USB 调试读与卡写已合并为单一菜单开关 **「开发者模式」（默认关）**；内部仍分别对应
+feature id `24`（调试桥）与 feature id `31`（卡写权限）。主机 `gate_set` 硬性拒绝 `>= 24`，所以只能在
+相机 Fenestra 菜单由人开启，主机无法远程启用。`fenestra_devtools.py
+doctor` 用 `gate_get` 读这两项，未开时 `gate_debug_bridge` /
+`gate_card_write` 判为不通过。扩展 opcode 在 `protocol=1` 回退模式下一律
+由主机以 `unsupported(3)` 拒绝，不会发送到相机。
 
 客户端默认请求受控协议 `v2`；若远端返回 `FDBR v1` 的完整性拒绝且当前请求为只读
 基础操作（`STATUS`、`REGISTERS`、`READ_MEMORY`、`MODULES`、`LOGS`、`MENU`、
@@ -65,7 +92,7 @@ data 最多 768 B。
 统一使用脱敏包装脚本；显式执行才打开 USB，`import` 不会连接相机。
 
 Windows 下无论走 WPD 还是 WinUSB 驱动均可零外部依赖直连（严格只读、禁写
-Flash）；`c98c21e` 下 USB 调试需先在相机菜单显式启用。
+Flash）；`r5e` 及整合版需先在相机菜单显式开启 **「开发者模式」**（默认关，同时允许 USB 读写）。
 
 `host/ptp_wpd.py` 优先尝试 `comtypes`，不可用或当前线程 COM 模式不兼容时
 自动回退到纯 `ctypes` 的 WPD COM vtable 驱动（`PortableDeviceApi.dll` /
@@ -94,7 +121,7 @@ Flash）；`c98c21e` 下 USB 调试需先在相机菜单显式启用。
 .\scripts\z63_debug_cli.ps1 probe-write --offset 0 --hex aabbccdd --json
 .\scripts\z63_debug_cli.ps1 probe-read --offset 0 --length 4 --json
 .\scripts\z63_debug_cli.ps1 pipeline --keys menu,right,ok,back `
-  --module cfgmenu --key-delay 0.2 --report build\pipeline.json --json
+  --module af_overlay --key-delay 0.2 --report build\pipeline.json --json
 .\scripts\z63_debug_cli.ps1 watch --interval 1 --cycles 5 `
   --color auto --jsonl build\watch.jsonl
 .\scripts\z63_debug_cli.ps1 tail-log --after 0 --interval 0.5 `
@@ -132,11 +159,11 @@ scripts/z63_debug_cli.sh status --json
   "result": {
     "key": 0,
     "value": 1,
-    "name": "gate.master_on",
-    "storage": "A:\\FENESTRA\\GATE.CFG",
+    "name": "debug.config[0]",
+    "storage": "volatile_ram",
     "present": true,
     "writable": true,
-    "volatile": false
+    "volatile": true
   }
 }
 ```
@@ -171,7 +198,7 @@ scripts/z63_debug_cli.sh status --json
 {
   "command": "flash-write",
   "accepted": false,
-  "reason": "Flash/NOR/NAND write and erase operations are prohibited; only controlled RAM and GATE.CFG state are available",
+  "reason": "Flash/NOR/NAND write and erase operations are prohibited; only controlled RAM and volatile debug config are available; GATE.CFG changes require GATE_SET",
   "flash_write": false,
   "nvm_write": false,
   "nor_write": false,
@@ -182,11 +209,47 @@ scripts/z63_debug_cli.sh status --json
 }
 ```
 
-`write-memory`、`flash-erase`、`nor-write`、`nor-erase`、`nand-write`、
-`nand-erase` 同样被拒绝；不要尝试用 `probe-write` 或任何参数绕过此边界。
+`FORBIDDEN_COMMANDS` 共 7 项：`write-memory`、`flash-write`、`flash-erase`、
+`nor-write`、`nor-erase`、`nand-write`、`nand-erase`。它们在 `main()` 解析
+参数后立即返回 `accepted=false` 与退出码 2，**不会打开 USB/PTP**。其余
+21 个子命令全部分类：13 个只读（`READ_ONLY_COMMANDS`：`status`、
+`registers`、`read`、`modules`、`logs`、`menu`、`probe-read`、`config-get`、
+`diagnose`、`doctor`、`smoke`、`watch`、`tail-log`），8 个受控写/注入
+（`trigger`、`key`、`toggle`、`run-test`、`config-set`、`probe-write`、
+`pipeline`、`dashboard`）。没有未分类命令。不要尝试用 `probe-write` 或
+任何参数绕过此边界。
+
+### `host/fenestra_devtools.py`（安全卡 IO）
+
+`fenestra_devtools.py` 是独立的卡级工具，复用 `z63_debug_cli.DebugBridgeClient`
+的 FDBG v2 扩展 opcode，以及 `fenestra_card_ptp.StandardCardReader` 的标准
+PTP 只读操作。它要求 `protocol=2`，所有写卡命令先过 `_require_write()`：
+相机未开 **「开发者模式」**（`status.write_enabled=false`）时抛 `PermissionError`，
+主机无法远程打开。它同样不暴露 Flash/NOR/NAND/NVM 写入、固件加载或任意
+地址写；每份输出都带 `flash_write_enabled=false` 等标志。
+
+| 子命令 | 性质 | 使用的扩展 opcode |
+|---|---|---|
+| `read-all [--no-fenestra]` | 只读 | 标准 PTP 读 + `FS_STAT` / `FS_READ_CHUNK` |
+| `list` / `backups` / `audit` | 只读 | `FS_LIST` / `FS_BACKUPS` / `FS_AUDIT` |
+| `doctor [--require-write]` | 只读 | `GATE_GET`（master、`24`、`31`） |
+| `diagnose` | 只读已有 DIAG.TXT | `DIAG_READ` |
+| `smoke` | 受控（相机侧模块健康自检） | `REMOTE_TEST(12)` |
+| `put` / `deploy` | **写卡** | `FS_WRITE_BEGIN/CHUNK/COMMIT`，失败自动 `FS_ROLLBACK` |
+| `delete` / `rollback` / `conclude` | **写卡** | `FS_DELETE` / `FS_ROLLBACK` |
+
+`put` 与 `deploy` 可写整个 `A:\FENESTRA\` 子树（`BOOT.BIN`、`PORTS/`、
+`FONTS/`、`LUTS/`、`*.wlm`、`GATE.CFG` 等），但仍严格限制在该子树内：
+路径总长受 FDBG v2 名称字段 `<48` 限制，最多 8 段、每段 1..31 字符，拒绝
+穿越、绝对路径、盘符/冒号、控制/非 ASCII、DOS 保留名以及 `BACKUP/`
+和 `AUDIT.LOG` 写入。`FS_WRITE_BEGIN` 必须携带 SHA-256 描述符，按 512 B
+分块上传后 `FS_WRITE_COMMIT` 由相机校验并原子替换，任何异常都会
+`FS_WRITE_ABORT`；主机随后回读 `FS_STAT` 比对 SHA-256，不一致时自动
+`FS_ROLLBACK` 或 `FS_DELETE`。单文件上限 16 MiB，`FENESTRA\` 总量上限
+64 MiB。
 
 `pipeline` 是一次性受控测试流：状态/门禁检查、白名单按键序列、目标模块
-关闭/开启并恢复初始状态、`GATE.CFG` 单键读写回读与恢复、256 B probe
+关闭/开启并恢复初始状态、8 个易失 RAM 调试配置槽读写回读与恢复、256 B probe
 写入/回读/恢复、全模块健康 smoke、最终状态检查。独立步骤失败会保留在 JSON
 报告中并继续其余步骤；`--report` 只能写新文件。
 
@@ -232,6 +295,37 @@ python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
 
 构建器需要的授权原厂输入由维护者本地提供；命令示例不保存其路径或文件名。
 本仓库构建和测试不写卡、不运行 QEMU、不声明物理相机验收。
+
+## 与 M6GA-Fenestra v0.4.0-alpha.3 和 alpha.4 的兼容边界
+
+- `M6GA-Fenestra` `main`（`v0.4.0-alpha.3`，`99d60bb3`）的 `z63-c201` Port 暴露核心
+  `FXP2` 能力（`STATUS`、`ECHO`、`IDENTITY`、`RTOS_MONITOR`、`LINUX_BRIDGE`），
+  支持最大 `262144` B 的可选扩展载荷协商与 `64 MiB / 128 MiB` 区域描述符上限
+  （`host/ptp_client.py` 已对齐）。
+- 该基线当前**未接线** `FDBG v2` 调试桥后端（`op 10` / `z63.debug.bridge`）。
+  本仓库的 `FDBG v2` 命令保留对旧版 v0.3 Port 及 Plan A `camera.debug.control`
+  扩展 Port 分支（`feat/z63-debug-control-20261226` + `M6GA-Plugins` `debug_bridge.wlm`）
+  的兼容；连接未接线 `op 10` 的版本时，核心探针与直控入口可用
+  `host/ptp_client.py hello|identity|status`、`host/ptp_rtos.py`（`op 7`）、
+  `host/linux_debug.py`（`op 6`）。
+- 只读标准 PTP 时用 `host/fenestra_devtools.py read-all --no-fenestra --output <dir>`。此模式不发送 FXP2 HELLO，保留空卡槽信息并跳过空槽查询。需要调试桥的命令仍要通过握手和权限检查。
+- 直连时，仅 `read-all --no-fenestra` 在未发现尼康设备时等待枚举，默认最多 10 秒，间隔 250 毫秒。检测到多台设备而未指定目标、目标不匹配或传输失败时立即报错。Windows 每轮先检查 WPD 接口，无需为探测创建 COM 对象。WPD 的传输超时由系统管理。
+- 使用 `--usbip` 时，可在模拟器开始监听后启动客户端。USB 枚举到首条 GetDeviceInfo 的 bulk OUT 确认共用 180 秒窗口，后续常规传输仍为 10 秒。显式 `--timeout` 按秒指定，跳过 USB/IP 枚举轮询并覆盖首包等待，也用于直连标准读取的枚举等待及 WinUSB 和 PyUSB 的传输。超时后不重发已提交的命令。
+- `v0.4.0-alpha.4` 的 `z63-c201` Port 通过 `camera.debug.control` v2 提供 `op 10`
+  异步邮箱与零拷贝批量 FD 桥；业务协议在 `debug_bridge.wlm` 中。宿主 CLI 已对齐
+  `READ_MEMORY`/`LOGS` 的 `arg0` 字段、`CONFIG_*` 16 B 记录、`REMOTE_KEY`、
+  `UI_TAP/GOTO/STATE` 输出格式以及批量写请求帧，日志游标为 uint32。旧 v2 端点明确返回参数错误时，仅读内存和日志按旧字段重试一次。
+- 配套插件 0.3.3 使用短文件名 `dbgbrdg.wlm`，默认关闭，仅允许查询状态。需同时使用含 `FS_INSTALL` 和模块查询扩展的 Port。旧版 0.3.2 仅返回模块总数时，宿主报告不支持明细。版本号和宿主命令列表无法证明设备支持所有扩展。
+- `MODULES` 和 `PLUGIN_RESULTS` 每页至多 8 项。启动结果取自当前阶段和锁存的错误，未采集的耗时、资源和 UI 计数以 `UINT32_MAX` 表示，宿主显示 `null`。`REMOTE_TEST` 全量模式按 `arg1` 游标每页至多 24 项，宿主核对每项和本页统计。`pipeline` 默认验证 `af_overlay`，只切换已有绑定的内存开关并恢复原状态。其他模块拒绝切换。触控注入缺少已验证入口时保持关闭。
+- 上传必须带 SHA-256。覆盖或删除会先校验原件，保存 `BACKUP/XXXXXXXX.TXT` 中的目标名和摘要，再把原件移至同序号的 `.BAK`。回滚消费最新同名备份，有当前版本时先备份。旧版无摘要的备份可以列出，不能据此回滚。第二次改名失败时尝试恢复原件，双重失败报 `rollback_failed`。多次改名无法保证断电原子性。部署恢复前核对当前文件的大小和 SHA-256，拒绝删除或替换已经变化的文件。
+- `diag-read` 默认只读。显式 `--dump` 在写入门控通过后生成当次 `DIAG.TXT`，完整读回核对长度和 CRC32。带备份清标记遇到已有备份或改名失败时拒绝操作。
+- `v0.4.0-alpha.3` 的 `GATE.CFG` 为 24 B `FXGT4`（`<8sIII`），且支持 `B:` 或 `A:`
+  活动启动盘；`tools/check_gate_cfg.py --source v0.4` 与 `tools/boot-diag-decode.py`
+  已覆盖该格式。机身内部 `z63.gate` v1 IPC 目录扩展到 `35`（`safe_format=32`、
+  `dehaze=33`、`noiseflt=34`、`burst_c40=35`），部分旧版 `FDBG v2` 端点的 `gate_get` 仅支持到 `1..31`（带 32..35 的新目录项会返回参数错误），`gate_set` 硬性限制为 `1..23` 或 `master`；alpha.4 最新目录新增 36（raw_precapture）、37（nraw_opengate）和 38（item51.nlog_nr），对应掩码位 35–37。宿主查询接受 1–38，写入范围仍限 1–23 或 master。
+- 卡目录在 `v0.4.0-alpha.3` 中新增 `FENESTRA/PLUGINS/`（插件 `.wlm`）与
+  `FENESTRA/SHUTTER_SOUND/`（快门音 WAV，默认 `HAJIMI.WAV`），`tools/fenestra_deploy.py`
+  与 `host/fenestra_devtools.py read-all` 均按子树递归处理。
 
 ## 验证边界
 

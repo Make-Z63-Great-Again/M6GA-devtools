@@ -2,6 +2,28 @@
 
 本文件对本仓库所有目录生效。中文为主；提交说明用英文。
 
+## 强制原则：先读 Docs 再实现
+
+**任何开发、修复、评审或测试任务，在动手改代码或执行操作前，必须先读对应文档（Docs）和 Skill，禁止凭印象直接实现。**
+
+标准工作流：**读 Docs / Skill → 查固件解析仓（如涉及相机功能）→ 确认安全边界与验证层级 → 小步实现 → 跑闸门与测试（必要时结合 `qemu-z63` 冷启验证）→ 按 L1/L2/L3/L4 汇报结果**。
+
+### 必读文档路由（按任务先读）
+
+| 你要做的事 | 动手前必须先读 | 对应 Skill |
+| --- | --- | --- |
+| **首次接入 / 任何开发任务** | [DEV-REQUIREMENTS-AND-GATES.md](docs/fenestra-dev/DEV-REQUIREMENTS-AND-GATES.md)、[DEV-LESSONS-AND-PITFALLS.md](docs/fenestra-dev/DEV-LESSONS-AND-PITFALLS.md)、[ARCHITECTURE.md](docs/fenestra-dev/ARCHITECTURE.md) | `skills/z63-fenestra-dev/SKILL.md` |
+| **涉及地址、前像、阶段 6、`flags=0x3`** | [C201-ADDRESS-TABLE.md](docs/fenestra-dev/C201-ADDRESS-TABLE.md)、[DEV-LESSONS-AND-PITFALLS.md](docs/fenestra-dev/DEV-LESSONS-AND-PITFALLS.md) | `skills/z63-fenestra-dev/SKILL.md` |
+| **新建/修改 `.wlm`、原生菜单注入（bit 9）** | [PLUGIN-GUIDE.md](docs/fenestra-dev/PLUGIN-GUIDE.md)、[C201-ADDRESS-TABLE.md](docs/fenestra-dev/C201-ADDRESS-TABLE.md) | `skills/z63-fenestra-native-menu/SKILL.md` |
+| **中文字库 MiSans / UI 文案** | [PLUGIN-GUIDE.md](docs/fenestra-dev/PLUGIN-GUIDE.md)（MiSans 章节）、[DEV-LESSONS-AND-PITFALLS.md](docs/fenestra-dev/DEV-LESSONS-AND-PITFALLS.md) | `skills/z63-fenestra-font-zh/SKILL.md` |
+| **调试 CLI / USB/PTP / `boot-diag` 解码** | [z63-debug-bridge.md](docs/z63-debug-bridge.md)、[DEBUG-CLI-QUICKSTART.md](docs/DEBUG-CLI-QUICKSTART.md) | `skills/z63-fenestra-debug-bridge/SKILL.md` |
+| **`GATE.CFG` / 统一目录 / 升级迁移** | [GATE-CFG-SAFETY.md](docs/GATE-CFG-SAFETY.md)、[fxgt2-unified-catalog.md](docs/fxgt2-unified-catalog.md) | — |
+| **FAT32 8.3 短名 / 卡布局检查** | [FAT32-8DOT3-AUDIT.md](docs/FAT32-8DOT3-AUDIT.md) | — |
+| **自定义快门声 WAV / `SHUTTER.CFG`** | [z63-shutter-sound-tools.md](docs/z63-shutter-sound-tools.md)、[z63-shutter-card-quickref.md](docs/z63-shutter-card-quickref.md) | — |
+| **结合模拟器测试 / 改动涉及开机流程** | [EMULATOR-TESTING-GUIDE.md](docs/fenestra-dev/EMULATOR-TESTING-GUIDE.md) | — |
+
+文档总索引见 [DEVTOOLS.md](docs/fenestra-dev/DEVTOOLS.md)。
+
 ## 仓库用途
 
 Fenestra（Nikon Z6III，固件 C2.01）的开发文档、离线工具链与受控调试 CLI。这里是**只读为主**的仓库：读卡、读调试桥、解码启动诊断、审计配置、校验前置条件；唯一带写入能力的是卡部署工具，且只写卡上 `FENESTRA\` 目录。
@@ -13,9 +35,23 @@ Fenestra（Nikon Z6III，固件 C2.01）的开发文档、离线工具链与受�
 | `host/` | 调试 CLI（`z63_debug_cli.py`）、PTP 客户端与传输层（WPD、WinUSB）、C2.01 前像与设备档案 |
 | `tools/` | 离线工具：启动诊断解码、`GATE.CFG` 检查、FAT32 8.3 审计、HIF/UI 检查、WLM 脚手架、卡部署、冒烟采集、公开闸门 |
 | `scripts/` | 调试 CLI 的 PowerShell/shell 包装 |
-| `docs/` | 架构、调试桥手册、CLI 快速上手、各类审计与安全说明 |
+| `docs/` | 架构、开发经验与要求、模拟器测试指南、调试桥手册、CLI 快速上手、各类审计与安全说明 |
 | `skills/` | 四个 Agent `SKILL.md` 工作流（调试桥、开发、中文字体、原生菜单） |
 | `tests/` | 自包含单元测试，不需要相机或原厂输入 |
+
+## 如何使用本仓库开发（快速流程）
+
+1. **先确认问题与范围**：在上方路由表打开对应 Docs / Skill，确认唯一目标平台是 `z63-c201`（不照抄 `z63-c202`）。涉及相机功能先查 `Make-Z63-Great-Again/Z-Firmware-Analysis` 的 `docs/`。
+2. **先做离线预检，再动手实现**：
+   - 新建 `.wlm` 用 `tools/fenestra_new_wlm.py` 生成脚手架（默认 portable `0x310000`；非 portable `core.hooks`/`FX_SDK_NATIVE` 仍须遵守租约、前像与回滚规则）。
+   - 改配置/卡布局先用 `tools/check_gate_cfg.py`、`tools/check.py`、`tools/fat32_8dot3_audit.py` 预检。
+   - 改中文/UI 先用 `tools/hif_reader.py`、`tools/stock_zh_glyph_guard.py`、`tools/fenestra_ui_lint.py` 校验。
+   - 改地址/映射/绑定先核对 `host/z63_item51_preimages.py`、`host/z63_ptp_profile.py`、`host/z63_debug_preimages.py`，并用 `tools/w2_memory_map_audit.py`、`tools/wlm_binding_audit.py` 审计。
+3. **小步实现并保持契约**：新功能默认关、遇错 fail closed、不改 stock 表、`APP_READY` 前禁卡 I/O、新增 CLI 命令必须归入 `READ_ONLY_COMMANDS` / 受控写 / `FORBIDDEN_COMMANDS`、新增公开包文件同步加入 `tools/export_devtools_bundle.py`。
+4. **结合模拟器（`qemu-z63`）做测试**：
+   - 改动影响开机流程、Loader/Core/Port、阶段 6 映射、前像门禁、`GATE.CFG` 启动行为或原生菜单表时，**必须按 [EMULATOR-TESTING-GUIDE.md](docs/fenestra-dev/EMULATOR-TESTING-GUIDE.md) 完成 10 阶段测试**（含冷启、`APP_READY` 前零卡 I/O、76 B 控制页 `boot-diag-decode.py` 解码、负向 fail-closed 注入、调试桥拒绝矩阵与回退循环）。
+   - 不要把 `fenestra-devtools` 的离线单测（L1）或模拟器通过（L3）宣称为真机验收（L4）。
+5. **过闸门并汇报**：跑完脱敏闸门、语法编译、全量单测与（如有需要）独立导出包校验，清理残留目录，按 L1/L2/L3/L4 明确标注“通过 / 失败 / 未测”。
 
 ## 本机工具
 

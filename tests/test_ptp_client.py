@@ -55,6 +55,24 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(ValueError):request_frame(session,id,2,data)
         self.client.submit(2,b'x');response=self.t.read(0x95e2,(),1056)
         with self.assertRaises(ValueError):parse_response(response,99,1,2)
+    def test_v04_region_bounds_and_dynamic_payload_limit(self):
+        fxr2 = struct.pack('<4sIII', b'FXR2', 2, 2, 32)
+        fxr2 += struct.pack('<4I2Q', 1, 1, 64 * 1024 * 1024, 0, 0x40000000, 1)
+        fxr2 += struct.pack('<4I2Q', 2, 1, 128 * 1024 * 1024, 1, 0xa0000000, (1 << 32) | 1)
+        with patch.object(self.client, 'query', return_value=fxr2):
+            regions = self.client.regions()
+        self.assertEqual([r['size'] for r in regions], [64 * 1024 * 1024, 128 * 1024 * 1024])
+        too_big = struct.pack('<4sIII', b'FXR2', 2, 1, 32)
+        too_big += struct.pack('<4I2Q', 1, 1, 64 * 1024 * 1024 + 1, 0, 0x40000000, 1)
+        with patch.object(self.client, 'query', return_value=too_big):
+            with self.assertRaises(ValueError):
+                self.client.regions()
+        self.client.payload_limit = 2048
+        with patch.object(self.client, 'query', return_value=b'x' * 2048) as mock_query:
+            self.assertEqual(len(self.client.read_region(1, 0, 2048)), 2048)
+            mock_query.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.client.read_region(1, 0, 2049)
 
 
 class _FakeFunction:
@@ -188,6 +206,16 @@ class WpdLocalTests(unittest.TestCase):
     def test_non_fenestra_operation_rejected_before_transport(self):
         with self.assertRaises(ValueError):self.w.operation(13,0x9440,())
         with self.assertRaises(ValueError):self.w.operation(13,0x95e2,(1,)*6)
+
+
+class Op6Op7ClientImportTests(unittest.TestCase):
+    def test_op6_op7_modules_import_without_opening_device(self):
+        import debug_terminal
+        import linux_debug
+        import ptp_rtos
+        self.assertTrue(hasattr(ptp_rtos, 'RtosDebug'))
+        self.assertTrue(hasattr(linux_debug, 'LinuxDebug'))
+        self.assertTrue(hasattr(debug_terminal, 'DebugTerminal'))
 
 
 if __name__=='__main__':unittest.main()

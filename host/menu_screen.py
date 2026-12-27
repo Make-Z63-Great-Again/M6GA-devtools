@@ -1,0 +1,129 @@
+"""Read QEMU Z63LIVE1 or an explicitly selected video capture device, locally."""
+import asyncio
+import hashlib
+import struct
+import time
+
+
+def read_scanout(path):
+    # QEMU publishes an odd sequence while writing. Bypass buffered read-ahead
+    # so the second read of the sequence actually observes the producer.
+    with path.open("rb", buffering=0) as stream:
+        for _ in range(50):
+            stream.seek(0)
+            header = stream.read(49)
+            if len(header) != 49 or header[:8] != b"Z63LIVE1":
+                raise ValueError("not a Z63LIVE1 scanout")
+            offset, capacity, seq, w, h, frames = struct.unpack_from("<IIQIIQ", header, 8)
+            size = w * h * 4
+            if offset != 4096 or not 0 < capacity <= 2048 * 2048 * 4:
+                raise ValueError("invalid scanout geometry")
+            if seq and not seq % 2 and not header[48] and w and h:
+                if size > capacity or max(w, h) > 4096:
+                    raise ValueError("invalid scanout dimensions")
+                stream.seek(offset)
+                data = stream.read(size)
+                stream.seek(16)
+                if stream.read(8) == header[16:24]:
+                    if len(data) != size:
+                        raise ValueError("truncated scanout frame")
+                    return (w, h), data, {"sequence": seq, "frames": frames}
+            time.sleep(0.02)
+    raise TimeoutError("no complete LCD frame available")
+
+
+def recognize(image, lines):
+    # Distinguish the yellow list highlight from the narrow orange tab icon.
+    width, height = image.size
+    sample = image.resize((64, height))
+    yellow = [y for y in range(height) if sum(
+        r > 185 and 145 < g <= r and b < 105
+        for r, g, b in (sample.getpixel((x, y)) for x in range(8, 62))) >= 32]
+    band = None
+    if height * .04 <= len(yellow) <= height * .18 and yellow[-1] - yellow[0] < height * .19:
+        band = [yellow[0], yellow[-1]]
+    title, selected, text = [], [], []
+    for y, x, line in sorted(lines):
+        if x < width * .1 or not line:
+            continue
+        text.append(line)
+        if y < height * .115:
+            title.append(line)
+        elif band and band[0] <= y <= band[1]:
+            selected.append(line)
+    return {"title": "".join(title), "selected": "".join(selected),
+            "highlight_y": band, "lines": text}
+
+
+async def _ocr(engine, image):
+    from winrt.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
+    from winrt.windows.storage.streams import DataWriter
+
+    # The icon rail interferes with Chinese line segmentation. Keep the PNG intact.
+    left = image.width // 10
+    image = image.crop((left, 0, image.width, image.height))
+    data = DataWriter()
+    data.write_bytes(image.convert("RGBA").tobytes("raw", "BGRA"))
+    bitmap = SoftwareBitmap.create_copy_from_buffer(
+        data.detach_buffer(), BitmapPixelFormat.BGRA8, *image.size, BitmapAlphaMode.IGNORE)
+    try:
+        result = await engine.recognize_async(bitmap)
+        lines = []
+        for line in result.lines:
+            rect = line.words[0].bounding_rect
+            lines.append((rect.y + rect.height / 2, left + rect.x, "".join(line.text.split())))
+        return lines
+    finally:
+        bitmap.close()
+
+
+class MenuScreen:
+    def __init__(self, args):
+        try:
+            from winrt.windows.globalization import Language
+            from winrt.windows.media.ocr import OcrEngine
+            from PIL import Image
+        except ImportError as exc:
+            raise RuntimeError("menu screenshots require Pillow and Windows OCR bindings") from exc
+        self.engine = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
+        if not self.engine:
+            raise RuntimeError("Windows Simplified Chinese OCR language pack required")
+        self.scanout, self.device, self.directory = args.scanout, args.capture_device, args.shots
+        # Check the image source and OCR before allowing the first key.
+        image, _ = self.frame()
+        asyncio.run(_ocr(self.engine, image))
+        self.directory.mkdir(parents=True, exist_ok=False)
+
+    def frame(self):
+        from PIL import Image
+        if self.scanout is not None:
+            size, data, meta = read_scanout(self.scanout)
+            return Image.frombytes("RGB", size, data, "raw", "BGRX"), meta
+        import cv2
+        camera = cv2.VideoCapture(self.device)
+        try:
+            ok, pixels = camera.read()
+            if not ok:
+                raise RuntimeError("no frame from selected capture device")
+            return Image.fromarray(cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB)), {"device": self.device}
+        finally:
+            camera.release()
+
+    def capture(self, result, checks, previous=None):
+        path = self.directory / f"step-{result['step']:02d}.png"
+        deadline = time.monotonic() + 3
+        while True:
+            image, meta = self.frame()
+            info = recognize(image, asyncio.run(_ocr(self.engine, image)))
+            failed = [key for key, value in checks.items() if info[key] != value]
+            if previous is not None and meta.get("sequence") == previous:
+                failed.append("unchanged scanout")
+            if not failed or time.monotonic() >= deadline:
+                break
+            time.sleep(.1)
+        with path.open("xb") as output:
+            image.save(output, format="PNG")
+        result["screen"] = {**meta, **info, "png": path.name, "size": image.size,
+                            "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        if failed:
+            raise ValueError("screen mismatch: " + ", ".join(failed))

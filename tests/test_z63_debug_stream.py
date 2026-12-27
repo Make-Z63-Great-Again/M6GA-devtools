@@ -31,9 +31,8 @@ class BridgeServer:
         self.pending_sequence = 0
         self.pending_action = 0
         self.bad_flags = False
-        self.gate_cfg = 1
-        self.gate_cfg_present = False
-        self.gate_cfg_writes = 0
+        self.debug_config = [0] * cli.CONFIG_SLOTS
+        self.debug_config_writes = 0
         self.probe = bytearray(256)
         self.fail_probe = False
         self.failing_modules = {2}
@@ -103,9 +102,7 @@ class BridgeServer:
             return self._reply(operation, request_id, 1)
         if operation == cli.PROBE_WRITE and (not payload or arg1 != len(payload)):
             return self._reply(operation, request_id, 1)
-        if operation in (cli.WRITE_MEMORY, cli.FLASH_WRITE, cli.FLASH_ERASE,
-                         cli.NOR_WRITE, cli.NOR_ERASE, cli.NAND_WRITE,
-                         cli.NAND_ERASE):
+        if operation == cli.WRITE_MEMORY:
             return self._reply(operation, request_id, 5)
         if operation == cli.STATUS:
             if self.pending_sequence and self.auto_ack:
@@ -130,9 +127,9 @@ class BridgeServer:
                     module["ui_puts"], module["bytes"]))
             return self._reply(operation, request_id, 0, bytes(body))
         if operation == cli.LOGS:
-            if not 1 <= arg1 <= 8:
+            if address or not 1 <= arg1 <= 8:
                 return self._reply(operation, request_id, 1)
-            chosen = [row for row in self.log_records if row["sequence"] > address][:arg1]
+            chosen = [row for row in self.log_records if row["sequence"] > arg0][:arg1]
             last = chosen[-1]["sequence"] if chosen else 0
             body = bytearray(struct.pack("<QII", last, self.log_dropped, len(chosen)))
             for row in chosen:
@@ -159,10 +156,10 @@ class BridgeServer:
             data = struct.pack("<6I", arg0, arg1, 1, 1, 1, 0)
             return self._reply(operation, request_id, 0, data)
         if operation == cli.REMOTE_TEST:
-            if address or arg1:
+            if address or (arg1 and arg0 != cli.TEST_ALL):
                 return self._reply(operation, request_id, 1)
             if arg0 == cli.TEST_ALL:
-                indices = list(range(len(self.modules)))
+                indices = list(range(len(self.modules)))[arg1:arg1 + cli.TEST_PAGE]
             elif arg0 < len(self.modules):
                 indices = [arg0]
             else:
@@ -181,19 +178,17 @@ class BridgeServer:
             struct.pack_into("<I", body, 8, failed)
             return self._reply(operation, request_id, 0, bytes(body))
         if operation in (cli.CONFIG_GET, cli.CONFIG_SET):
-            if address or arg0 != 0:
+            if address or arg0 >= cli.CONFIG_SLOTS:
                 return self._reply(operation, request_id, 6 if arg0 else 1)
             if operation == cli.CONFIG_GET and arg1:
                 return self._reply(operation, request_id, 1)
             if operation == cli.CONFIG_SET and arg1 not in (0, 1):
                 return self._reply(operation, request_id, 1)
             if operation == cli.CONFIG_SET:
-                self.gate_cfg = arg1
-                self.gate_cfg_present = True
-                self.gate_cfg_writes += 1
-            flags = cli.CONFIG_WRITABLE | (
-                cli.CONFIG_PRESENT if self.gate_cfg_present else 0)
-            data = struct.pack("<4I", arg0, self.gate_cfg, flags, 0)
+                self.debug_config[arg0] = arg1
+                self.debug_config_writes += 1
+            data = struct.pack("<4I", arg0, self.debug_config[arg0],
+                               cli.CONFIG_PRESENT | cli.CONFIG_WRITABLE, 0)
             return self._reply(operation, request_id, 0, data)
         if operation == cli.PROBE_READ:
             if address or not 1 <= arg1 <= 64 or arg0 + arg1 > len(self.probe):
@@ -277,13 +272,51 @@ class DebugStreamTests(unittest.TestCase):
         self.bridge = cli.DebugBridgeClient(self.client)
         self.bridge.hello()
 
+    def test_health_checks_every_page_and_validates_counts(self):
+        self.server.modules *= 3
+        self.server.enabled_modules *= 3
+        self.server.failing_modules = {26}
+        report = self.bridge.run_test()
+        self.assertEqual((report["total"], report["passed"], report["failed"]), (27, 26, 1))
+        self.assertFalse(report["checks"][26]["pass"])
+        with mock.patch.object(self.bridge, "modules", return_value={"modules": [{"index": 0, "file": "a"}]}):
+            bad = struct.pack("<10I", 1, 1, 0, 1, 0, 8, 4, 0, 0, 0)
+            with mock.patch.object(self.bridge, "_request", return_value=(bad, 0)):
+                with self.assertRaisesRegex(ValueError, "summary"):
+                    self.bridge.run_test()
+
+    def test_plugin_results_reject_stalled_pages_and_decode_unknown_values(self):
+        page = struct.pack("<II16s8I", 1, 1, b"mod0", 3, 0, 1, *([0xFFFFFFFF] * 5))
+        with mock.patch.object(self.bridge, "_request", return_value=(page, 0)):
+            self.assertIsNone(self.bridge.plugin_results()["plugins"][0]["elapsed_ms"])
+        with mock.patch.object(self.bridge, "_request", return_value=(struct.pack("<II", 1, 0), 0)):
+            with self.assertRaisesRegex(ValueError, "geometry"):
+                self.bridge.plugin_results()
+
+    def test_default_pipeline_restores_overlay_on_interrupted_toggle(self):
+        self.server.modules[0]["name"] = b"afoverly.wlm"
+        self.server.modules[1]["name"] = b"dbgbrdg.wlm"
+        self.assertEqual(self.bridge.resolve_module("debug_bridge")["index"], 1)
+        self.assertEqual(self.bridge.resolve_module("af_overlay")["index"], 0)
+        original = self.bridge.toggle
+
+        def interrupt(module, state):
+            if state == "on":
+                raise IOError("interrupted")
+            return original(module, state)
+
+        with mock.patch.object(self.bridge, "toggle", side_effect=interrupt):
+            report = self.bridge.pipeline(key_delay=0)
+        self.assertFalse(report["ok"])
+        self.assertEqual(self.server.enabled_modules[0], 1)
+
     def test_pipeline_roundtrip_and_restore_gate_cfg_probe_and_module(self):
         self.server.failing_modules = set()
         report = self.bridge.pipeline(
             ("menu", "right", "ok", "back"), "mod0", key_delay=0)
         self.assertTrue(report["ok"])
         self.assertEqual([step["name"] for step in report["steps"]], [
-            "status", "key-sequence", "module-toggle", "config-gate-cfg",
+            "status", "key-sequence", "module-toggle", "config-ram-roundtrip",
             "probe-256-roundtrip", "module-health-smoke", "final-status",
         ])
         details = {step["name"]: step["detail"] for step in report["steps"]}
@@ -291,17 +324,20 @@ class DebugStreamTests(unittest.TestCase):
                          ["menu", "right", "ok", "back"])
         self.assertEqual([item["enabled"] for item in details["module-toggle"]["toggles"]],
                          [False, True])
-        words = details["config-gate-cfg"]["words"]
-        self.assertEqual(len(words), 1)
-        self.assertEqual(words[0]["key"], 0)
-        self.assertTrue(words[0]["restored"] == words[0]["initial"])
-        self.assertEqual(details["config-gate-cfg"]["storage"],
-                         "A:\\FENESTRA\\GATE.CFG")
+        words = details["config-ram-roundtrip"]["words"]
+        self.assertEqual(len(words), cli.CONFIG_SLOTS)
+        self.assertEqual([word["key"] for word in words],
+                         list(range(cli.CONFIG_SLOTS)))
+        for word in words:
+            self.assertTrue(word["restored"] == word["initial"])
+        self.assertEqual(details["config-ram-roundtrip"]["storage"],
+                         "volatile_ram")
+        self.assertTrue(details["config-ram-roundtrip"]["volatile"])
         probe = details["probe-256-roundtrip"]
         self.assertEqual(probe["written_sha256"], probe["readback_sha256"])
-        self.assertEqual(self.server.gate_cfg, 1)
-        self.assertTrue(self.server.gate_cfg_present)
-        self.assertEqual(self.server.gate_cfg_writes, 2)
+        self.assertEqual(self.server.debug_config, [0] * cli.CONFIG_SLOTS)
+        self.assertEqual(self.server.debug_config_writes,
+                         2 * cli.CONFIG_SLOTS)
         self.assertEqual(self.server.probe, bytearray(256))
 
     def test_pipeline_failure_is_reported_and_other_steps_continue(self):
@@ -311,7 +347,7 @@ class DebugStreamTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         steps = {step["name"]: step for step in report["steps"]}
         self.assertFalse(steps["probe-256-roundtrip"]["passed"])
-        self.assertTrue(steps["config-gate-cfg"]["passed"])
+        self.assertTrue(steps["config-ram-roundtrip"]["passed"])
         self.assertTrue(steps["module-health-smoke"]["passed"])
         self.assertTrue(steps["final-status"]["passed"])
 
