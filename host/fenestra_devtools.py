@@ -1,4 +1,4 @@
-"""Fenestra Z6III DevTools: card read-all, guarded Fenestra writes, closed loop.
+"""Fenestra Z6III DevTools: card access, deployment and controlled menu checks.
 
 Importing this module never opens a camera. Requests are explicit CLI commands
 that speak standard PTP/MTP reads and the camera's fail-closed FDBG v2 card FS.
@@ -18,7 +18,7 @@ from ptp_client import Client, PtpError
 from z63_debug_cli import (
     BRIDGE_OPERATION, DebugBridgeClient, DebugBridgeError,
     FS_CHUNK, FS_MAX_FILE_BYTES, FS_MAX_TOTAL_BYTES,
-    validate_card_name, validate_card_read_path,
+    parse_ui_page, validate_card_name, validate_card_read_path,
 )
 from fenestra_card_ptp import (
     CardPtpError, DEFAULT_CHUNK, MAX_STANDARD_OBJECT, StandardCardReader,
@@ -508,6 +508,142 @@ def command_smoke(args):
         return _smoke_data(bridge, args.target or "all", args.name or [])
 
 
+def _menu_plan(steps):
+    if not 1 <= len(steps) <= 64:
+        raise ValueError("menu-debug requires 1..64 steps")
+    plan = []
+    page = None
+    for step in steps:
+        parts = step.lower().split(":")
+        action = parts[0]
+        if action in ("goto", "expect") and len(parts) in (2, 3):
+            page = parse_ui_page(parts[1])
+            if page != 690 and not 0x7000 <= page <= 0x7018:
+                raise ValueError(f"page outside menu navigation whitelist: {step}")
+            row = int(parts[2]) if len(parts) == 3 else None
+        elif action in ("up", "down") and len(parts) == 2 and page is not None:
+            row = int(parts[1])
+            if plan[-1]["selected_row"] == row:
+                raise ValueError("key must target a different row")
+        else:
+            raise ValueError(f"invalid menu step: {step}")
+        if row is not None and not 0 <= row <= 65535:
+            raise ValueError(f"invalid menu row: {step}")
+        plan.append({"action": action, "page_id": page, "selected_row": row})
+    return plan
+
+
+def _menu_snapshot(bridge, required):
+    state = bridge.ui_state()
+    for field in required:
+        if not state[field]:
+            raise RuntimeError(f"menu requires {field} (open a menu on a live UI_STATE Port)")
+    return state
+
+
+def command_menu_debug(args):
+    screen_only = args.steps == ["screen"]
+    plan = [{"action": "screen"}] if screen_only else _menu_plan(args.steps)
+    source = args.scanout is not None or args.capture_device is not None
+    if source != bool(args.shots) or (screen_only or args.check) and not source:
+        raise ValueError("use --shots NEW_DIR with --scanout FILE or --capture-device INDEX")
+    if args.capture_device is not None and args.capture_device < 0:
+        raise ValueError("capture device must be a non-negative index")
+    for spec in args.check:
+        number, _, condition = spec.partition(":")
+        field, _, expected = condition.partition("=")
+        expected = "".join(expected.split())
+        if not 1 <= int(number) <= len(plan) or field not in ("title", "selected") or not expected:
+            raise ValueError("--check requires STEP:title=TEXT or STEP:selected=TEXT")
+        checks = plan[int(number) - 1].setdefault("checks", {})
+        if field in checks:
+            raise ValueError("duplicate screen check")
+        checks[field] = expected
+    actions = {step["action"] for step in plan}
+    report = {"ok": False, "dry_run": not args.execute, "plan": plan, "steps": [],
+              "command_is_read_only": not args.execute or screen_only or actions == {"expect"}}
+    if source:
+        report["screen_source"] = "qemu-scanout" if args.scanout else "capture-device"
+        report["shots"] = str(args.shots)
+    if not args.execute:
+        report["ok"] = True
+        return report
+    screen = None
+    if source:
+        from menu_screen import MenuScreen
+        screen = MenuScreen(args)
+    if screen_only:
+        result = {"step": 1, **plan[0], "ok": False}
+        report["steps"].append(result)
+        try:
+            screen.capture(result, result.get("checks", {}))
+            result["ok"] = report["ok"] = True
+        except (RuntimeError, ValueError, OSError) as exc:
+            result["error"] = {"type": type(exc).__name__, "message": str(exc)}
+        return report
+    with open_session(args) as (_, _, bridge, _):
+        status = _status_document(bridge)
+        for field in ("enabled", "attached", "preimage_ok", "menu_snapshot_ready"):
+            if not status.get(field):
+                raise RuntimeError(f"menu requires bridge {field}")
+        required = ["live_page", "menu_installed", "preimage_ok", "master_on"]
+        if "goto" in actions:
+            required.append("ui_goto_confirmed")
+        if actions & {"up", "down"}:
+            required.append("ui_key_confirmed")
+        state = report["initial"] = _menu_snapshot(bridge, required)
+        for index, step in enumerate(plan, 1):
+            action, page, row = step["action"], step["page_id"], step["selected_row"]
+            result = {"step": index, **step, "ok": False}
+            report["steps"].append(result)
+            start = time.monotonic()
+            try:
+                previous = None
+                # OCR can take seconds. Never send the next key to a different selection.
+                if screen and index > 1 and action != "expect":
+                    current = _menu_snapshot(bridge, required)
+                    if any(current[k] != state[k] for k in ("page_id", "selected_row")):
+                        result["actual"] = current
+                        raise RuntimeError("menu changed during screen capture")
+                if screen and args.scanout and (action in ("up", "down") or
+                                               action == "goto" and state["page_id"] != page):
+                    previous = screen.frame()[1]["sequence"]
+                if action == "goto":
+                    ack = result["ack"] = bridge.ui_goto(page)
+                    if not ack["accepted"] or not ack["preimage_ok"]:
+                        raise RuntimeError("menu navigation rejected")
+                elif action in ("up", "down"):
+                    if state["selected_row"] == row:
+                        raise ValueError("key must target a different row")
+                    result["ack"] = bridge.ui_key(action)
+                # An acknowledgement is not a UI transition. Retry reads only.
+                deadline = time.monotonic() + 2.0
+                while True:
+                    state = result["actual"] = _menu_snapshot(bridge, required)
+                    if state["page_id"] == page and (row is None or state["selected_row"] == row):
+                        break
+                    if action != "goto" and state["page_id"] != page:
+                        raise RuntimeError("unexpected menu page")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("menu did not reach expected page/row")
+                    time.sleep(0.1)
+                if screen:
+                    screen.capture(result, step.get("checks", {}), previous)
+                result["ok"] = True
+            except (RuntimeError, ValueError, OSError) as exc:
+                result["error"] = {"type": type(exc).__name__, "message": str(exc)}
+                if screen and "screen" not in result:
+                    try:
+                        screen.capture(result, {})
+                    except (RuntimeError, ValueError, OSError) as capture_error:
+                        result["screen_error"] = str(capture_error)
+                return report
+            finally:
+                result["elapsed_ms"] = round((time.monotonic() - start) * 1000)
+    report["ok"] = True
+    return report
+
+
 def _parse_items(args):
     items = []
     for spec in args.item or []:
@@ -753,6 +889,17 @@ def build_parser():
     smoke.add_argument("--target", default="all")
     smoke.add_argument("--name", action="append")
 
+    menu = sub.add_parser("menu-debug", allow_abbrev=False,
+                          help="preview or run controlled menu navigation with live assertions")
+    menu.add_argument("steps", nargs="+", metavar="STEP",
+                      help="goto:PAGE[:ROW], expect:PAGE[:ROW], up:ROW, down:ROW or standalone screen")
+    source = menu.add_mutually_exclusive_group()
+    source.add_argument("--scanout", type=Path, help="QEMU Z63LIVE1 LCD file")
+    source.add_argument("--capture-device", type=int, help="explicit HDMI/USB video capture index")
+    menu.add_argument("--shots", type=Path, help="new local folder for per-step PNGs and OCR")
+    menu.add_argument("--check", action="append", default=[], help="STEP:title=TEXT or STEP:selected=TEXT")
+    menu.add_argument("--execute", action="store_true", help="connect and run (default: offline preview)")
+
     deploy = sub.add_parser("deploy", help="guarded multi-file deploy with backup and rollback state")
     deploy.add_argument("--item", action="append", metavar="NAME=LOCAL")
     deploy.add_argument("--file", action="append", type=Path)
@@ -779,6 +926,7 @@ def main(argv=None):
         "doctor": command_doctor,
         "diagnose": command_diagnose,
         "smoke": command_smoke,
+        "menu-debug": command_menu_debug,
         "deploy": command_deploy,
         "conclude": command_conclude,
     }

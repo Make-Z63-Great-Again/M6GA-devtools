@@ -17,15 +17,12 @@ z63dbg status
 
 所有成功输出共用信封：`{"command","read_only","firmware":"C 2.01","payload_limit","result"}`；带身份信息时可能多 `model`。B 版没有顶层 `ok`，异常直接为非零退出和 Python 报错。`read_only` 是 CLI 分类，个别无写命令（如不带 `--dump` 的 `diag-read`）仍显示 `false`。
 
-**入口映射（以本仓库代码为准）。** 本仓库 `host/z63_debug_cli.py main()` 只暴露
-`status`、`modules`、`logs`、`menu` 等 21 个基础子命令加 7 个硬拒命令名
-（`FORBIDDEN_COMMANDS`，打开 USB 前退出 2）；下表 `gate-get` 起的 FDBG v2
-扩展**没有**做成它的子命令，而是 `DebugBridgeClient` 的方法，由
-`host/fenestra_devtools.py` 的子命令调用：`doctor` 读 gate（master、`24`、`31`），
+**入口映射。** `host/z63_debug_cli.py` 提供 `ui-state`、`ui-goto`、`ui-key` 等单步命令。
+`host/fenestra_devtools.py menu-debug` 支持[按路径自动调试菜单](DEVTOOL-USAGE-ZH.md#菜单自动调试)，默认仅离线预览。
+两个入口共用 `DebugBridgeClient`。在 `host/fenestra_devtools.py` 中，`doctor` 读 gate（master、`24`、`31`），
 `diagnose` 调 `diag_read(dump=False)`，`list`/`backups`/`audit` 只读，
 `put`/`delete`/`rollback`/`deploy` 写卡且需相机已开 **「开发者模式」**
-（单个合并开关，默认关；开启后同时放开 feature id `24` 与 feature id `31`）。`gate-set`、`flag-clear`、`ui-goto`、`ui-tap`
-只有 Python 方法，没有 CLI 入口。协议细节见 `docs/z63-debug-bridge.md`。
+（单个合并开关，默认关；开启后同时放开 feature id `24` 与 feature id `31`）。协议细节见 `docs/z63-debug-bridge.md`。
 
 | 命令（接在 `z63dbg` 后） | 必填 / 范围 | `result` 结构 | 预期与边界 |
 |---|---|---|---|
@@ -40,8 +37,8 @@ z63dbg status
 | `card_stat(NAME)` → `put`/`deploy` 内部 | 必填 | `name,path,exists,size,flags,crc32,sha256` | 只查 `A:\FENESTRA\` |
 | `card_read(NAME)` → `read-all --output DIR` | 输出目录必须不存在或为空 | `name,path,total_bytes,bytes,crc32,sha256` | 读卡；不覆盖已有本地文件 |
 | `card_write(NAME, bytes)` → `put --name NAME --file LOCAL` | **写卡**；本地文件必须存在 | `name,path,session_id,exists,size,crc32,sha256` | 仅 `A:\FENESTRA\` 整棵子树；禁穿越/绝对路径/控制字符/保留名/`BACKUP/`/`AUDIT.LOG`，路径受 FDBG v2 名称字段 `<48` 限制；需 SHA-256 校验并原子替换 |
-| `ui_goto(PAGE)` | **注入导航**，method only；别名或正整数 ID | `page_id,page_hex,accepted,preimage_ok` | `setup/690`、`fenestra/0x7000`、`h265/0x7001`、`nraw/0x7002`、`desqueeze/0x7003`；`accepted` 不等于界面已确认 |
-| `ui_state()` | method only | `page_id,page_hex,selected_row,rows,master_on,armed_mask,menu_installed,ui_tap_confirmed,ui_goto_confirmed,ui_key_confirmed,preimage_ok` | 正常应见 `menu_installed=true,rows=51,preimage_ok=true` |
+| `ui-goto --page PAGE` | **受控导航**，别名或正整数 ID | `page_id,page_hex,accepted,preimage_ok` | `setup/690`、`fenestra/0x7000`、`video/0x7011` 等。`accepted` 只表示已受理 |
+| `ui-state` | 只读 | `live_page,page_id,page_hex,selected_row,rows,master_on,armed_mask,menu_installed,ui_tap_confirmed,ui_goto_confirmed,ui_key_confirmed,preimage_ok` | 仅 `live_page=true` 时用于实时断言。新版 `rows` 是设置菜单总行数，不能作为当前子页行号上限 |
 
 **成功样例（计数/日志/trigger 随运行变化）：**
 

@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "host"))
 
 import fenestra_devtools as devtools
+import menu_screen
 from fenestra_card_ptp import (
     CardPtpError, StandardCardReader, parse_object_info, parse_ptp_string,
     parse_storage_info, safe_output_path,
@@ -459,6 +460,145 @@ class CardFsHostTests(unittest.TestCase):
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
             self.assertIn("Z63_CARD_FS_OK", ran.stdout)
+
+
+class MenuDebugTests(unittest.TestCase):
+    status = struct.pack("<14I", 2, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1)
+
+    @staticmethod
+    def state(page=690, row=0, flags=13, current=1):
+        return struct.pack("<8IQ", page, row, 51, 1, 3, flags, 1, 2, current)
+
+    def run_menu(self, steps, *replies):
+        bridge = cli.DebugBridgeClient(Client(None))
+        bridge._request = unittest.mock.Mock(side_effect=[
+            (data, 0) if isinstance(data, bytes) else data for data in (self.status, *replies)])
+        output = io.StringIO()
+        with unittest.mock.patch.object(devtools, "open_session", FakeSession(bridge).open), \
+                contextlib.redirect_stdout(output):
+            code = devtools.main(["menu-debug", *steps.split(), "--execute"])
+        self.calls = [(call.args[0], call.kwargs.get("arg0")) for call in bridge._request.call_args_list]
+        return code, json.loads(output.getvalue())
+
+    def test_preview_and_invalid_plans_never_connect(self):
+        with unittest.mock.patch.object(devtools, "open_session") as connect:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(devtools.main(["menu-debug", "goto:video", "down:1"]), 0)
+            doc = json.loads(out.getvalue())
+            self.assertTrue(doc["dry_run"] and doc["command_is_read_only"])
+            self.assertEqual(doc["plan"][1]["page_id"], 0x7011)
+            for steps in (["down:1"], ["goto:setup", "ok"], ["goto:0x7019"],
+                          ["goto:setup", "up:-1"], ["goto:setup"] * 65):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(devtools.main(["menu-debug", *steps, "--execute"]), 1)
+            connect.assert_not_called()
+
+    def test_live_navigation_polls_only_reads_and_checks_cursor(self):
+        page = 0x7000
+        code, doc = self.run_menu("goto:fenestra:0 down:1 up:0 expect:fenestra:0",
+            self.state(), struct.pack("<3I", page, 1, 1), self.state(), self.state(page),
+            struct.pack("<2I", 2, 2), self.state(page, 1),
+            struct.pack("<2I", 1, 1), self.state(page), self.state(page))
+        self.assertEqual(code, 0, doc)
+        self.assertFalse(doc["command_is_read_only"])
+        self.assertEqual(doc["initial"]["armed_mask"], "0x200000003")
+        self.assertTrue(all(step["ok"] for step in doc["steps"]))
+        self.assertEqual([call for call in self.calls if call[0] != cli.UI_STATE],
+                         [(cli.STATUS, None), (cli.UI_GOTO, page), (cli.REMOTE_KEY, 2), (cli.REMOTE_KEY, 1)])
+
+    def test_refuse_legacy_null_and_missing_key_before_first_goto(self):
+        legacy = struct.pack("<8I", 690, 0, 51, 1, 3, 13, 1, 0)
+        for state in (legacy, self.state(current=0), self.state(flags=5), self.state(flags=12)):
+            code, doc = self.run_menu("goto:setup down:1", state)
+            self.assertEqual(code, 1, doc)
+            self.assertEqual(self.calls, [(cli.STATUS, None), (cli.UI_STATE, None)])
+
+    def test_ack_without_transition_times_out_and_stops(self):
+        with unittest.mock.patch.object(devtools.time, "monotonic", side_effect=[0, 0, 3, 3]):
+            code, doc = self.run_menu("goto:fenestra down:1", self.state(),
+                                      struct.pack("<3I", 0x7000, 1, 1), self.state())
+        self.assertEqual(code, 2, doc)
+        self.assertEqual(len(doc["steps"]), 1)
+        self.assertEqual(doc["steps"][0]["actual"]["page_id"], 690)
+        self.assertEqual(doc["steps"][0]["error"]["type"], "TimeoutError")
+
+    def test_cursor_stuck_after_valid_ack_never_resends_key(self):
+        with unittest.mock.patch.object(devtools.time, "monotonic", side_effect=range(0, 30, 3)):
+            code, doc = self.run_menu("expect:setup:0 down:1 up:0", self.state(), self.state(),
+                                      struct.pack("<2I", 2, 2), self.state())
+        self.assertEqual(code, 2, doc)
+        self.assertEqual(doc["steps"][-1]["actual"]["selected_row"], 0)
+        self.assertEqual(doc["steps"][-1]["error"]["type"], "TimeoutError")
+        self.assertEqual([arg for op, arg in self.calls if op == cli.REMOTE_KEY], [2])
+
+    def test_expect_only_needs_no_control_capability(self):
+        code, doc = self.run_menu("expect:setup:0", self.state(flags=1), self.state(flags=1))
+        self.assertEqual(code, 0, doc)
+        self.assertTrue(doc["command_is_read_only"])
+        self.assertEqual({op for op, arg in self.calls}, {cli.STATUS, cli.UI_STATE})
+
+    def test_screen_preview_and_invalid_checks_never_open_device(self):
+        args = ["menu-debug", "screen", "--shots", "unused", "--scanout", "test.live"]
+        with unittest.mock.patch.object(devtools, "open_session") as connect, \
+                unittest.mock.patch.object(menu_screen, "MenuScreen") as screen, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(devtools.main(args + ["--check", "1:title=扩展功能"]), 0)
+            for spec in ("0:title=x", "2:selected=x", "1:bad=x", "1:title= "):
+                self.assertEqual(devtools.main(args + ["--execute", "--check", spec]), 1)
+            self.assertEqual(devtools.main(["menu-debug", "screen", "--execute"]), 1)
+            screen.assert_not_called()
+            connect.assert_not_called()
+
+    def test_scanout_rejects_torn_truncated_and_oversized_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            live = Path(directory) / "live.bin"
+            header = struct.pack("<8sIIQIIQ", b"Z63LIVE1", 4096, 8, 2, 2, 1, 5).ljust(4096, bytes(1))
+            live.write_bytes(header + bytes(8))
+            self.assertEqual(menu_screen.read_scanout(live), ((2, 1), bytes(8), {"sequence": 2, "frames": 5}))
+            for bad in (header[:20], header + bytes(7), header[:24] + struct.pack("<I", 3) + header[28:]):
+                live.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    menu_screen.read_scanout(live)
+            live.write_bytes(header[:16] + struct.pack("<Q", 3) + header[24:] + bytes(8))
+            with unittest.mock.patch.object(menu_screen.time, "sleep"), self.assertRaises(TimeoutError):
+                menu_screen.read_scanout(live)
+
+    def test_screen_highlight_and_ocr_disagreement_stop_next_key(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("optional Pillow not installed")
+        image = Image.new("RGB", (320, 200))
+        image.paste((252, 210, 10), (40, 25, 310, 45))
+        lines = [(10, 10, "icon"), (10, 105, "扩展功能"), (35, 42, "照片功能"), (58, 42, "视频功能")]
+        screen = menu_screen.MenuScreen.__new__(menu_screen.MenuScreen)
+        screen.engine = None
+        screen.frame = lambda: (image, {"sequence": 2})
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(menu_screen, "MenuScreen", return_value=screen), \
+                unittest.mock.patch.object(menu_screen, "_ocr", return_value=lines), \
+                unittest.mock.patch.object(menu_screen, "time") as timer:
+            screen.directory = Path(directory)
+            timer.monotonic.side_effect = [0, 4]
+            code, doc = self.run_menu("expect:setup down:1 --scanout x --shots y --check 1:selected=视频功能",
+                                      self.state(), self.state())
+            self.assertEqual(code, 2, doc)
+            self.assertEqual(len(doc["steps"]), 1)
+            evidence = doc["steps"][0]["screen"]
+            self.assertEqual((evidence["title"], evidence["selected"]), ("扩展功能", "照片功能"))
+            png = (screen.directory / evidence["png"]).read_bytes()
+            self.assertEqual(evidence["sha256"], hashlib.sha256(png).hexdigest())
+            self.assertNotIn((cli.REMOTE_KEY, 2), self.calls)
+
+    def test_reject_incorrect_ack_lost_reply_and_wrong_page_without_retry(self):
+        for replies in ((struct.pack("<2I", 2, 16),), (TimeoutError("lost"),),
+                        (struct.pack("<2I", 2, 2), self.state(0x7000, 1))):
+            code, doc = self.run_menu("expect:setup:0 down:1 up:0", self.state(), self.state(), *replies)
+            self.assertEqual(code, 2, doc)
+            self.assertTrue(doc["steps"][0]["ok"])
+            self.assertFalse(doc["steps"][1]["ok"])
+            self.assertEqual(len(doc["steps"]), 2)
+            self.assertEqual(self.calls.count((cli.REMOTE_KEY, 2)), 1)
 
 
 class DevtoolsCliTests(unittest.TestCase):
