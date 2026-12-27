@@ -17,6 +17,9 @@ FILES = (
     "docs/fenestra-dev/ARCHITECTURE.md",
     "docs/fenestra-dev/C201-ADDRESS-TABLE.md",
     "docs/fenestra-dev/PLUGIN-GUIDE.md",
+    "docs/fenestra-dev/DEV-LESSONS-AND-PITFALLS.md",
+    "docs/fenestra-dev/DEV-REQUIREMENTS-AND-GATES.md",
+    "docs/fenestra-dev/EMULATOR-TESTING-GUIDE.md",
     "docs/fenestra-dev/DEVTOOLS.md",
     "docs/fenestra-dev/DEVTOOLS-PROVENANCE.md",
     "docs/DEBUG-CLI-QUICKSTART.md",
@@ -119,7 +122,8 @@ public `Z63-Ultra/fenestra-devtools` layout.
 
 - `docs/fenestra-dev/`: C2.01 architecture, address/preimage rules, plugin and
   devtools guides, including stage-6 `[0x41800000, 0x451f8fff]`, `flags=0x3`,
-  native-menu bit 9 and MiSans coverage rules.
+  native-menu bit 9 and MiSans coverage rules, plus lessons/pitfalls,
+  requirements/gates and the 10-stage `qemu-z63` emulator testing guide.
 - `docs/z63-debug-bridge.md`: controlled debug bridge manual and `--json`
   examples, including `diagnose`, `doctor`, `smoke`, `pipeline`, `watch`,
   `tail-log`, `dashboard` and FDBG v1 read-only auto-negotiation fallback.

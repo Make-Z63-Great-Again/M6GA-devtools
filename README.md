@@ -5,9 +5,16 @@ public `Z63-Ultra/fenestra-devtools` layout.
 
 ## Contents
 
+- `AGENTS.md`: agent onboarding rules requiring docs-first development,
+  safety boundaries, tool routing, simulator gating and verification levels.
 - `docs/fenestra-dev/`: C2.01 architecture, address/preimage rules, plugin and
   devtools guides, including stage-6 `[0x41800000, 0x451f8fff]`, `flags=0x3`,
-  native-menu bit 9 and MiSans coverage rules.
+  native-menu bit 9 and MiSans coverage rules, plus:
+  - `DEV-LESSONS-AND-PITFALLS.md`: verified lessons, pitfalls and common errors.
+  - `DEV-REQUIREMENTS-AND-GATES.md`: engineering requirements, security policy
+    and pre-commit/PR gates.
+  - `EMULATOR-TESTING-GUIDE.md`: integrating offline checks with `qemu-z63` and
+    the full 10-stage emulator test workflow.
 - `docs/z63-debug-bridge.md`: controlled debug bridge manual and `--json`
   examples, including `diagnose`, `doctor`, `smoke`, `pipeline`, `watch`,
   `tail-log`, `dashboard` and FDBG v1 read-only auto-negotiation fallback.
