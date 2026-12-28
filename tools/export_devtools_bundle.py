@@ -80,6 +80,7 @@ FILES = (
     "tests/test_stock_zh_glyph_guard.py",
     "tests/test_ptp_client.py",
     "tests/test_ptp_winusb.py",
+    "tests/test_usb_screenshot.py",
     "tests/test_w2_memory_map_audit.py",
     "tests/test_w5_zh.py",
     "tests/test_wlm_binding_audit.py",
@@ -203,8 +204,9 @@ camera and reports `selected_backend` (`wpd`, `winusb` or null),
 
 - No Flash, NOR or NAND write/erase is implemented. FDBG v2 defines no such
   opcode: `WRITE_MEMORY(9)` is the only reserved write opcode and is always
-  denied, while opcodes `17..35` are the read-only/controlled FDBG v2
-  extensions (`GATE_*`, `DIAG_*`, `FLAG_CLEAR`, `FS_*`, `UI_*`). The 7 CLI
+  denied, while opcodes `17..38` are the read-only/controlled FDBG v2
+  extensions (`GATE_*`, `DIAG_*`, `FLAG_CLEAR`, `FS_*`, `UI_*`, `SCREENSHOT`).
+  The 7 CLI
   command names in `FORBIDDEN_COMMANDS` (`write-memory`, `flash-write/erase`,
   `nor-write/erase`, `nand-write/erase`) return exit code 2 before opening
   USB/PTP; every other subcommand is classified as read-only or controlled.

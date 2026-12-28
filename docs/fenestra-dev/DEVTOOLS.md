@@ -14,6 +14,7 @@ C2.01 阶段 6、原生菜单、MiSans 与受控 debug bridge 的最新约束。
 | [DEV-REQUIREMENTS-AND-GATES.md](DEV-REQUIREMENTS-AND-GATES.md) | 开发要求、安全边界、四级验证与提交前闸门 |
 | [EMULATOR-TESTING-GUIDE.md](EMULATOR-TESTING-GUIDE.md) | 结合 `qemu-z63` 模拟器的测试方法与 10 阶段完整流程 |
 | [debug bridge 指南](../z63-debug-bridge.md) | 受控 USB/PTP 协议、CLI 与 `--json` 样例 |
+| [DevTool 使用说明](../DEVTOOL-USAGE-ZH.md) | 卡读写、按名称直达菜单、`menu-debug` 自动调试与 `--usb-screen` USB 直连截图 |
 | `skills/z63-fenestra-dev/SKILL.md` | 通用开发者 Agent 入口 |
 | `skills/z63-fenestra-native-menu/SKILL.md` | 原生菜单注入与 bit-9 规避 |
 | `skills/z63-fenestra-font-zh/SKILL.md` | MiSans 覆盖检查与 stock 回退 |

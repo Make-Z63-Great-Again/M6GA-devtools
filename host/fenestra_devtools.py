@@ -543,7 +543,9 @@ def _menu_snapshot(bridge, required):
 
 
 def command_menu_debug(args):
-    source = args.scanout is not None or args.capture_device is not None
+    usb_screen = bool(getattr(args, "usb_screen", False))
+    source = args.scanout is not None or args.capture_device is not None or usb_screen
+    external_source = args.scanout is not None or args.capture_device is not None
     direct = args.command == "menu-open"
     screen_only = not direct and args.steps == ["screen"]
     if direct:
@@ -560,8 +562,9 @@ def command_menu_debug(args):
         plan = [{"action": "goto", **match, "selected_row": None}]
     else:
         plan = [{"action": "screen"}] if screen_only else _menu_plan(args.steps)
-    if source != bool(args.shots) or (screen_only or args.check) and not source:
-        raise ValueError("use --shots NEW_DIR with --scanout FILE or --capture-device INDEX")
+    if source != bool(args.shots) or ((screen_only or args.check) and not source):
+        raise ValueError(
+            "use --shots NEW_DIR with --usb-screen, --scanout FILE or --capture-device INDEX")
     if args.capture_device is not None and args.capture_device < 0:
         raise ValueError("capture device must be a non-negative index")
     for spec in args.check:
@@ -578,16 +581,42 @@ def command_menu_debug(args):
     report = {"ok": False, "dry_run": not args.execute, "plan": plan, "steps": [],
               "command_is_read_only": not args.execute or screen_only or actions == {"expect"}}
     if source:
-        report["screen_source"] = "qemu-scanout" if args.scanout else "capture-device"
+        report["screen_source"] = ("usb-screen" if usb_screen else
+                                   "qemu-scanout" if args.scanout else "capture-device")
         report["shots"] = str(args.shots)
     if not args.execute:
         report["ok"] = True
         return report
     screen = None
-    if source:
+    if external_source:
         from menu_screen import MenuScreen
         screen = MenuScreen(args)
     if screen_only:
+        if usb_screen:
+            with open_session(args) as (_, _, bridge, _):
+                status = _status_document(bridge)
+                for field in ("attached", "preimage_ok", "menu_snapshot_ready"):
+                    if not status.get(field):
+                        raise RuntimeError(f"menu requires bridge {field}")
+                state = report["initial"] = _menu_snapshot(
+                    bridge, ["live_page", "preimage_ok"])
+                gate = bridge.gate_get(BRIDGE_FEATURE_ID)
+                if not gate["master_on"] or not gate["armed"]:
+                    raise RuntimeError(
+                        "USB screenshot requires Developer Mode in Fenestra > System")
+                from menu_screen import UsbMenuScreen
+                screen = UsbMenuScreen(args, bridge, timeout=args.timeout or 60.0)
+                result = {"step": 1, **plan[0], "ok": False, "actual": state}
+                report["steps"].append(result)
+                try:
+                    screen.capture(result, result.get("checks", {}), expected={
+                        "page_id": state["page_id"],
+                        "selected_row": state["selected_row"],
+                    })
+                    result["ok"] = report["ok"] = True
+                except (RuntimeError, ValueError, OSError, TimeoutError) as exc:
+                    result["error"] = {"type": type(exc).__name__, "message": str(exc)}
+            return report
         result = {"step": 1, **plan[0], "ok": False}
         report["steps"].append(result)
         try:
@@ -610,11 +639,20 @@ def command_menu_debug(args):
             required.append("ui_key_confirmed")
         state = report["initial"] = _menu_snapshot(bridge, required)
         already_there = direct and state["page_id"] == plan[0]["page_id"]
-        if direct and not already_there:
+        if (direct and not already_there) or usb_screen:
             # The WLM's enabled flag is separate from the Port's live developer gate.
             gate = bridge.gate_get(BRIDGE_FEATURE_ID)
             if not gate["master_on"] or not gate["armed"]:
-                raise RuntimeError("menu-open requires Developer Mode in Fenestra > System")
+                label = "menu-open" if direct and not already_there else "USB screenshot"
+                raise RuntimeError(f"{label} requires Developer Mode in Fenestra > System")
+        if usb_screen:
+            from menu_screen import UsbMenuScreen
+            # Probes op 38 + FS_CAPS bulk-read before any menu action; unsupported
+            # or legacy endpoints raise here and never send UI_GOTO / REMOTE_KEY.
+            screen = UsbMenuScreen(args, bridge, timeout=args.timeout or 60.0)
+            pre = screen.initial_meta
+            if pre["page_id"] != state["page_id"] or pre["selected_row"] != state["selected_row"]:
+                raise RuntimeError("USB screenshot page/row differs from live UI_STATE")
         for index, step in enumerate(plan, 1):
             action, page, row = step["action"], step["page_id"], step["selected_row"]
             result = {"step": index, **step, "ok": False}
@@ -623,7 +661,7 @@ def command_menu_debug(args):
             try:
                 previous = None
                 # OCR can take seconds. Never send the next key to a different selection.
-                if screen and index > 1 and action != "expect":
+                if screen and (index > 1 or usb_screen) and action != "expect":
                     current = _menu_snapshot(bridge, required)
                     if any(current[k] != state[k] for k in ("page_id", "selected_row")):
                         result["actual"] = current
@@ -631,6 +669,14 @@ def command_menu_debug(args):
                 if screen and args.scanout and (action in ("up", "down") or
                                                action == "goto" and state["page_id"] != page):
                     previous = screen.frame()[1]["sequence"]
+                acted = not already_there and action != "expect"
+                if screen and usb_screen and acted:
+                    if (action in ("up", "down") or
+                            state["page_id"] != page or
+                            row is not None and state["selected_row"] != row):
+                        previous = screen.last_pixel_sha256
+                    # Always capture fresh pixels after an action, never reuse preflight.
+                    screen.discard_pending()
                 if already_there:
                     report["command_is_read_only"] = result["already_there"] = True
                     result["actual"] = state
@@ -653,14 +699,24 @@ def command_menu_debug(args):
                     if time.monotonic() >= deadline:
                         raise TimeoutError("menu did not reach expected page/row")
                     time.sleep(0.1)
-                if screen:
+                if usb_screen:
+                    expected = {"page_id": state["page_id"],
+                                "selected_row": state["selected_row"]}
+                    screen.capture(result, step.get("checks", {}), previous, expected=expected)
+                elif screen:
                     screen.capture(result, step.get("checks", {}), previous)
                 result["ok"] = True
-            except (RuntimeError, ValueError, OSError) as exc:
+            except (RuntimeError, ValueError, OSError, TimeoutError) as exc:
                 result["error"] = {"type": type(exc).__name__, "message": str(exc)}
                 if screen and "screen" not in result:
                     try:
-                        screen.capture(result, {})
+                        if usb_screen:
+                            screen.discard_pending()
+                            expected = {"page_id": state["page_id"],
+                                        "selected_row": state["selected_row"]}
+                            screen.capture(result, {}, expected=expected)
+                        else:
+                            screen.capture(result, {})
                     except (RuntimeError, ValueError, OSError) as capture_error:
                         result["screen_error"] = str(capture_error)
                 return report
@@ -927,6 +983,8 @@ def build_parser():
         source = command.add_mutually_exclusive_group()
         source.add_argument("--scanout", type=Path, help="QEMU Z63LIVE1 LCD file")
         source.add_argument("--capture-device", type=int, help="explicit HDMI/USB video capture index")
+        source.add_argument("--usb-screen", action="store_true",
+                            help="capture menu frames over FDBG v2 op 38 (requires --shots and --execute)")
         command.add_argument("--shots", type=Path, help="new local folder for per-step PNGs and OCR")
         command.add_argument("--check", action="append", default=[], help="STEP:title=TEXT or STEP:selected=TEXT")
         command.add_argument("--execute", action="store_true", help="connect and run (default: offline preview)")

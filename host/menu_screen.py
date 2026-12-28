@@ -1,10 +1,46 @@
-"""Read QEMU Z63LIVE1 or an explicitly selected video capture device, locally."""
+"""Read QEMU Z63LIVE1, video capture, or FDBG v2 USB menu frames, locally."""
 import asyncio
 import hashlib
 import io
 import struct
 import sys
 import time
+
+
+def decode_screenshot(body, width, height):
+    """Decode Y0 Y1 U V groups plus a full A8 plane to opaque RGB on black."""
+    from PIL import Image
+    if (width != 1024 or height != 682 or width % 2 or height % 2 or
+            len(body) != width * height * 3):
+        raise ValueError("screenshot body geometry differs")
+    row_bytes = width * 2
+    pairs_per_row = width // 2
+    y_plane = bytearray(width * height)
+    cb_half = bytearray(pairs_per_row * height)
+    cr_half = bytearray(pairs_per_row * height)
+    view = memoryview(body)
+    for y in range(height):
+        row = view[y * row_bytes:(y + 1) * row_bytes]
+        base = y * width
+        half_base = y * pairs_per_row
+        y_plane[base:base + width:2] = row[0::4]
+        y_plane[base + 1:base + width:2] = row[1::4]
+        cb_half[half_base:half_base + pairs_per_row] = row[2::4]
+        cr_half[half_base:half_base + pairs_per_row] = row[3::4]
+    cb = Image.frombytes("L", (pairs_per_row, height), bytes(cb_half))
+    cr = Image.frombytes("L", (pairs_per_row, height), bytes(cr_half))
+    ycbcr = Image.merge("YCbCr", (
+        Image.frombytes("L", (width, height), bytes(y_plane)),
+        cb.resize((width, height), Image.Resampling.NEAREST),
+        cr.resize((width, height), Image.Resampling.NEAREST),
+    ))
+    rgb = ycbcr.convert("RGB")
+    alpha = Image.frombytes("L", (width, height), body[width * height * 2:])
+    rgba = rgb.convert("RGBA")
+    rgba.putalpha(alpha)
+    out = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    out.alpha_composite(rgba)
+    return out.convert("RGB")
 
 
 def read_scanout(path):
@@ -104,24 +140,37 @@ async def _ocr(engine, image):
         bitmap.close()
 
 
+def _create_ocr_engine():
+    try:
+        import PIL  # noqa: F401
+        if sys.platform == "darwin":
+            from Vision import VNRecognizeTextRequest
+            engine = VNRecognizeTextRequest.new()
+            engine.setRecognitionLanguages_(["zh-Hans", "en-US"])
+            engine.setUsesLanguageCorrection_(False)
+            return engine
+        from winrt.windows.globalization import Language
+        from winrt.windows.media.ocr import OcrEngine
+        engine = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
+        if not engine:
+            raise RuntimeError("Windows Simplified Chinese OCR language pack required")
+        return engine
+    except ImportError as exc:
+        backend = "pyobjc-framework-Vision" if sys.platform == "darwin" else "Windows OCR bindings"
+        raise RuntimeError(f"menu screenshots require Pillow and {backend}") from exc
+
+
+def _save_screen(directory, step_number, image, meta, info):
+    path = directory / f"step-{step_number:02d}.png"
+    with path.open("xb") as output:
+        image.save(output, format="PNG")
+    return {**meta, **info, "png": path.name, "size": image.size,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
 class MenuScreen:
     def __init__(self, args):
-        try:
-            from PIL import Image
-            if sys.platform == "darwin":
-                from Vision import VNRecognizeTextRequest
-                self.engine = VNRecognizeTextRequest.new()
-                self.engine.setRecognitionLanguages_(["zh-Hans", "en-US"])
-                self.engine.setUsesLanguageCorrection_(False)
-            else:
-                from winrt.windows.globalization import Language
-                from winrt.windows.media.ocr import OcrEngine
-                self.engine = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
-                if not self.engine:
-                    raise RuntimeError("Windows Simplified Chinese OCR language pack required")
-        except ImportError as exc:
-            backend = "pyobjc-framework-Vision" if sys.platform == "darwin" else "Windows OCR bindings"
-            raise RuntimeError(f"menu screenshots require Pillow and {backend}") from exc
+        self.engine = _create_ocr_engine()
         self.scanout, self.device, self.directory = args.scanout, args.capture_device, args.shots
         # Check the image source and OCR before allowing the first key.
         image, _ = self.frame()
@@ -159,5 +208,57 @@ class MenuScreen:
             image.save(output, format="PNG")
         result["screen"] = {**meta, **info, "png": path.name, "size": image.size,
                             "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        if failed:
+            raise ValueError("screen mismatch: " + ", ".join(failed))
+
+
+class UsbMenuScreen:
+    """Capture 1024x682 menu frames from Port over FDBG v2 op 38 (one per call)."""
+
+    def __init__(self, args, bridge, *, timeout=30.0):
+        self.bridge = bridge
+        self.timeout = timeout
+        self.directory = args.shots
+        self.engine = _create_ocr_engine()
+        # Preflight doubles as the initial page/row check, OCR self-check, and the
+        # action baseline pixel digest; a non-action step 1 reuses it directly.
+        image, meta = self.frame()
+        self._pending = (image, meta, asyncio.run(_ocr(self.engine, image)))
+        self.initial_meta = dict(meta)
+        self.last_pixel_sha256 = meta["pixel_sha256"]
+        self.directory.mkdir(parents=True, exist_ok=False)
+
+    def frame(self):
+        shot = self.bridge.screenshot(timeout=self.timeout)
+        image = decode_screenshot(shot["data"], shot["width"], shot["height"])
+        return image, {
+            "source": "usb-screen",
+            "token": shot["token"],
+            "page_id": shot["page_id"],
+            "selected_row": shot["selected_row"],
+            "pixel_sha256": hashlib.sha256(image.tobytes()).hexdigest(),
+        }
+
+    def discard_pending(self):
+        self._pending = None
+
+    def capture(self, result, checks, previous=None, expected=None):
+        if self._pending is not None:
+            image, meta, lines = self._pending
+            self._pending = None
+        else:
+            image, meta = self.frame()
+            lines = asyncio.run(_ocr(self.engine, image))
+        self.last_pixel_sha256 = meta["pixel_sha256"]
+        info = recognize(image, lines)
+        failed = [key for key, value in checks.items() if info[key] != value]
+        if previous is not None and meta["pixel_sha256"] == previous:
+            failed.append("unchanged pixels")
+        if expected is not None:
+            if meta["page_id"] != expected["page_id"]:
+                failed.append("captured page_id differs")
+            if meta["selected_row"] != expected["selected_row"]:
+                failed.append("captured selected_row differs")
+        result["screen"] = _save_screen(self.directory, result["step"], image, meta, info)
         if failed:
             raise ValueError("screen mismatch: " + ", ".join(failed))

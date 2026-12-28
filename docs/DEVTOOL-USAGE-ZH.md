@@ -90,6 +90,8 @@ JSON 中 `dry_run=true` 仅表示预览。`steps` 记录目标、回执、实际
 ### 自动截图和中文识别
 
 只在指定画面来源、全新的 `--shots` 目录和 `--execute` 时采集。普通菜单调试无需 OCR 依赖。
+画面来源三选一：`--usb-screen`（真机 USB 直连截图，推荐）、`--scanout FILE`（QEMU 文件）或
+`--capture-device N`（采集卡）。
 
 macOS 使用本机 Apple Vision。安装 `python3 -m pip install Pillow pyobjc-framework-Vision` 后即可使用下方截图命令。终端中用 `python3` 并将多行命令合成一行。使用 HDMI 采集卡时还需授予运行终端摄像头权限。
 
@@ -110,6 +112,53 @@ python -B host/fenestra_devtools.py --usbip HOST:PORT menu-debug expect:fenestra
 真机画面需要独立的视频源。连接输出菜单画面的 HDMI 采集卡，安装 `opencv-python-headless`，将 `--scanout live.bin` 换成 `--capture-device N`（已确认的采集卡编号），使用本机 USB 时去掉 `--usbip HOST:PORT`。先用 `screen` 核对来源。FDBG 不传整屏图像，工具不会自动选摄像头。采集卡须输出完整菜单，黑边、缩放、非黄色主题或其他语言可能影响识别。
 
 每步在电脑上保存完整 PNG，JSON 的 `screen` 字段记录文件名、SHA-256、分辨率、OCR 文本、标题、黄色高亮区和选中项。识别在本机进行。`--check` 步号从 1 开始，`title` 和 `selected` 忽略空白后精确匹配。未指定文字断言时只记录识别结果。屏幕未匹配时最多轮询约 3 秒，保留最后一帧并停止，退出码 2。控制步骤需要画面变化时也会校验 QEMU 帧序号。独立 `screen` 只读文件最后一帧，不能证明模拟器仍在运行。
+
+### USB 直连截图（`--usb-screen`）
+
+`--usb-screen` 通过 FDBG v2 `SCREENSHOT(38)` 直接从相机内存读取 Port 抓取的全屏菜单叠加层，
+**不需要 HDMI 采集卡、不需要开模拟器，也不做任何存储卡读写**。仅依赖 Pillow 做像素解码与 PNG 保存
+（OCR 断言仍按上文安装 Windows OCR / macOS Vision 依赖）。
+
+前提条件：
+
+- 相机已手动开启 **开发者模式**（`GATE_GET(24)` 的 `master_on` 与 `armed` 均为真），且 Port 支持 op 38。
+- 当前为后置 LCD 显示且处于 Port 支持的菜单布局（编辑框、非菜单画面等会被 Port 拒绝）。
+- 显式传 `--usb-screen --shots NEW_DIR --execute`，缺任一项只做离线预览或直接拒绝，绝不打开相机。
+- `--usb-screen` 与 `--scanout` / `--capture-device` 互斥。
+
+```powershell
+# 只截当前菜单画面并核对标题与选中项（全程只读，不发按键）
+python -B host/fenestra_devtools.py menu-debug screen --usb-screen --shots out/usb-screen-01 `
+  --check 1:title=扩展功能 --check 1:selected=照片功能 --execute
+
+# 单会话完成菜单动作并在每步抓取 USB 截图（与动作共用同一个 bridge / PTP 会话）
+python -B host/fenestra_devtools.py menu-debug goto:fenestra:0 down:1 up:0 `
+  --usb-screen --shots out/usb-menu-01 --check 1:selected=照片功能 --check 2:selected=视频功能 --execute
+
+# menu-open 同样支持：直达目标页后保存 PNG 并做 OCR / 页号 / 行号核对
+python -B host/fenestra_devtools.py menu-open video --usb-screen --shots out/usb-open-01 `
+  --check 1:title=视频功能 --execute
+```
+
+行为与 fail-closed 约定：
+
+1. **动作前预检**：先检查 FDBG v2、`STATUS`、40 字节实时 `UI_STATE` 与开发者模式 gate，再在同一会话执行
+   `FS_CAPS` 协商（必须有 `READ_BULK` 能力和足够大的 `payload_limit`）并试抓一帧 op 38。
+   旧桥返回 `unsupported`（或不支持 bulk read）时直接退出（退出码 1，JSON 中 `status=3`），
+   **不会发出任何 `UI_GOTO` 或按键**。
+2. **预检帧复用**：预检抓到的首帧同时用于 OCR 自检和首步只读画面（如独立 `screen`、第 1 步 `expect` 或
+   `already_there=true`），不会为同一步重复抓两次。真正执行切页或按键前会先核对当前页面/行号未在
+   OCR 期间被改动，动作并回读到目标 `page_id`/`selected_row` 后再抓一次新帧。
+3. **三重核对**：
+   - 每张 op 38 帧的 `page_id`、`selected_row` 必须与该步 `UI_STATE` 回读一致，防止抓到过期缓存帧；
+   - 真正改变位置的动作要求新帧解码后 RGB 像素 SHA-256 与动作前基线不同（**比较像素摘要，不比 token**，
+     因为相机端可能复用同一 token），像素未变判为失败并停止后续步骤；
+   - 指定 `--check STEP:title=...` 或 `STEP:selected=...` 时按 OCR 文本精确核对，失败即停止后续按键。
+4. **租约刷新与超时边界**：Port 在 10 秒空闲（含主机 OCR / 导航耗时）后释放 bulk 缓冲区，所以每次抓帧
+   开始都会重新发一次 `FS_CAPS`（同一帧的 64 个分块之间不重复发），旧租约过期也不影响跨步骤截图。
+   单次截图传输受 `--timeout`（`--usb-screen` 默认 60 秒预算）与 USB 会话超时约束；Port 对分块始终返回请求长度，
+   主机严格核对回显偏移、精确长度、`total` 与 CRC32，任一不符立即报错并保留已抓到的证据（若有），
+   绝不无限重试或补发按键。
 
 ## 3. 已知速度（真机实测参考）
 

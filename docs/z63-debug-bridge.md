@@ -11,7 +11,7 @@
   `write-memory`、`flash-write/erase`、`nor-write/erase`、
   `nand-write/erase` 这 7 个命令名在打开 USB/PTP 前退出码 2（见
   `FORBIDDEN_COMMANDS`）。FDBG v2 没有为 Flash/NOR/NAND 定义 opcode：
-  编号 `17..35` 已分配给下文的只读/受控扩展，主机侧不存在能发出此类
+  编号 `17..38` 已分配给下文的只读/受控扩展（含纯内存截图 `38`），主机侧不存在能发出此类
   写擦除请求的代码路径。
 - 不提供任意地址写、native call、shell、模块上传、二进制加载或刷机入口。
 - RAM 读取只允许 C2.01 DDR `[0xa00000000, 0xa3fffffff]`，单次 `1..512` 字节；
@@ -58,7 +58,7 @@ data 最多 768 B。
 `CONFIG_SET(14)`、`PROBE_WRITE(15)`、`PROBE_READ(16)`。
 拒绝 opcode：`WRITE_MEMORY(9)`。
 
-FDBG v2 扩展 opcode（`17..35`，仅 `protocol=2`）：
+FDBG v2 扩展 opcode（`17..38`，仅 `protocol=2`）：
 
 | opcode | 名称 | 性质 | 主机侧边界 |
 |---|---|---|---|
@@ -70,6 +70,38 @@ FDBG v2 扩展 opcode（`17..35`，仅 `protocol=2`）：
 | `24`–`27` | `FS_WRITE_BEGIN/CHUNK/COMMIT/ABORT` | **写卡** | 需相机菜单 **「开发者模式」**（合并控制 feature id `24` 与 feature id `31`）已开；仅 `A:\FENESTRA\` 子树，必须 SHA-256 校验 + 原子替换；禁写 `BACKUP/` 与 `AUDIT.LOG` |
 | `28`–`30` | `UI_TAP` / `UI_GOTO` / `UI_STATE` | 注入 / 只读 | `TAP`、`GOTO` 只走白名单页面与按键 |
 | `31`–`35` | `FS_LIST` / `FS_DELETE` / `FS_BACKUPS` / `FS_ROLLBACK` / `FS_AUDIT` | 只读 / 受控写 | `DELETE`、`ROLLBACK` 为受控写，其余只读 |
+| `36` / `37` | `PLUGIN_RESULTS` / `FS_CAPS` | 只读 | `FS_CAPS` 协商大块传输能力（`READ_BULK` flag=1） |
+| `38` | `SCREENSHOT` | 只读（内存） | 抓取全屏菜单叠加层；要求开发者模式、后置 LCD 与受支持布局；无卡 I/O |
+
+### `SCREENSHOT(38)` 线协议
+
+`SCREENSHOT` 直接复用当前 FDBG v2 会话（`DebugBridgeClient.screenshot()`），
+全程只读写相机内存，不打开或读取存储卡，不触发菜单动作。使用前必须已经通过
+`negotiate_fs_chunk(32768)`（`FS_CAPS(37)`）确认对端支持 `READ_BULK`
+（`flags & 1`）且 FXP2 `payload_limit` 足以容纳 `32768 + 16` 字节数据及协议头；
+不满足时主机按 `unsupported(3)` 失败，不回退到 512 B 小块盲抓。
+Port 会在 10 秒空闲（包括主机 OCR 或菜单导航耗时）后释放协商的大块缓冲区租约，
+因此主机**每抓一帧**（而非每个分块，也不跨帧缓存协商结果）都在帧首重新执行一次
+`FS_CAPS(32768)` 刷新租约。
+
+1. **申请帧**：空 payload，`arg0=0`、`arg1=0`、`address=0`。回复 data 必须为
+   精确 24 B `<6I>`：`frame_token`（非零）、`width`（必须为 `1024`）、`height`
+   （必须为 `682`）、`total`（必须为 `width*height*3 = 2095104`）、`page_id`、
+   `selected_row`。
+2. **读取分块**：空 payload，`arg0=byte_offset`、`arg1=length`（`1..32768`）、
+   `address=frame_token`。回复 data 为 `<4I>`（`offset`、`length`、`total`、
+   该分块 `CRC32`）紧接 `length` 字节数据。主机逐字段核对回显偏移、长度、总长度
+   与 CRC32（Port 始终按请求长度提交，故 `length` 必须精确等于请求的 `arg1`），
+   任一分块不符立即 fail closed，不拼接残缺帧。
+3. **像素布局**：body 前 `width*height*2` 字节为颜色平面，每 4 字节一组
+   `Y0 Y1 U V`（`U`/`V` 分别对应 Cb/Cr，相邻两个横向像素共用一组色度）；随后
+   `width*height` 字节为全尺寸 A8 alpha 平面。主机用 Pillow `YCbCr` 做全范围
+   BT.601 转 RGB，再将 alpha 叠加到纯黑背景上，输出不透明 RGB PNG。
+
+Port 侧在显式开发者模式、后置 LCD 且为受支持菜单布局时抓取稳定的全屏菜单叠加层。
+旧版桥对 op 38 或 bulk `FS_CAPS` 返回 `unsupported` 或其他不支持错误时，
+`menu-debug` / `menu-open` 的 `--usb-screen` 会在发送任何 `UI_GOTO` / `REMOTE_KEY`
+菜单动作之前停止。
 
 USB 调试读与卡写已合并为单一菜单开关 **「开发者模式」（默认关）**；内部仍分别对应
 feature id `24`（调试桥）与 feature id `31`（卡写权限）。主机 `gate_set` 硬性拒绝 `>= 24`，所以只能在

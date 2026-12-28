@@ -95,8 +95,8 @@ RAM 探针。协议 v2 支持白名单按键、模块健康测试、256 B 调试
 CLI 层按命令名硬拒 `FORBIDDEN_COMMANDS` 的 7 项（`write-memory`、
 `flash-write/erase`、`nor-write/erase`、`nand-write/erase`，打开 USB 前退出
 2）；线协议层 `WRITE_MEMORY(9)` 永久 `denied`，且 FDBG v2 没有为
-Flash/NOR/NAND 定义 opcode——编号 `17..35` 已是 `GATE_*`、`DIAG_*`、
-`FLAG_CLEAR`、`FS_*`、`UI_*` 扩展。详细命令与 `--json` 样例见
+Flash/NOR/NAND 定义 opcode——编号 `17..38` 已是 `GATE_*`、`DIAG_*`、
+`FLAG_CLEAR`、`FS_*`、`UI_*`、`SCREENSHOT` 扩展（`38` 仅读内存画面，不做卡 I/O）。详细命令与 `--json` 样例见
 [debug bridge 指南](../z63-debug-bridge.md)。
 
 ## 目录地图

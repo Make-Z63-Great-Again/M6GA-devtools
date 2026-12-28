@@ -69,6 +69,7 @@ FS_ROLLBACK = 34
 FS_AUDIT = 35
 PLUGIN_RESULTS = 36
 FS_CAPS = 37
+SCREENSHOT = 38
 V1_OPERATIONS = frozenset((STATUS, REGISTERS, READ_MEMORY, MODULES, LOGS, MENU, TRIGGER))
 
 GATE_MASTER = 0xFFFFFFFF
@@ -81,6 +82,11 @@ FS_CAPS_FLAG_READ_BULK = 1
 FS_CAPS_FLAG_WRITE_BULK = 2
 FS_CAPS_FLAG_UNBOUNDED_READ = 4
 FS_CAPS_FLAG_DIAG_AUDIT_BULK = 8
+SCREENSHOT_MAX_CHUNK = 32768
+SCREENSHOT_WIDTH = 1024
+SCREENSHOT_HEIGHT = 682
+SCREENSHOT_TOTAL_BYTES = SCREENSHOT_WIDTH * SCREENSHOT_HEIGHT * 3
+SCREENSHOT_LAYOUT = "y0y1uv_a8"
 FS_MAX_NAME = 48
 FS_MAX_FILE_BYTES = 16 * 1024 * 1024
 FS_MAX_TOTAL_BYTES = 64 * 1024 * 1024
@@ -390,6 +396,15 @@ class DebugBridgeClient:
         elif operation == FS_CAPS:
             if data or arg1:
                 raise ValueError("fs caps takes no payload")
+        elif operation == SCREENSHOT:
+            if data or address > 0xFFFFFFFF:
+                raise ValueError("screenshot takes an empty payload and a 32-bit token address")
+            if arg0 == 0 and arg1 == 0:
+                if address:
+                    raise ValueError("screenshot start takes address=0")
+            elif address == 0 or not 1 <= arg1 <= SCREENSHOT_MAX_CHUNK:
+                raise ValueError(
+                    f"screenshot read requires 1..{SCREENSHOT_MAX_CHUNK} bytes and a nonzero token")
         elif data:
             raise ValueError("unexpected payload for debug bridge operation")
         if self.protocol_version == PROTOCOL_VERSION_V1 and operation not in V1_OPERATIONS:
@@ -1334,6 +1349,67 @@ class DebugBridgeClient:
             "ui_key_confirmed": bool(flags & 8),
             "preimage_ok": bool(preimage_ok),
         }
+
+    def screenshot(self, *, chunk_size=SCREENSHOT_MAX_CHUNK, timeout=None):
+        """Capture a stable 1024x682 menu frame over FDBG op 38 (RAM only, no card I/O)."""
+        if type(chunk_size) is not int or not 1 <= chunk_size <= SCREENSHOT_MAX_CHUNK:
+            raise ValueError(f"screenshot chunk_size must be 1..{SCREENSHOT_MAX_CHUNK}")
+        if self.protocol_version != PROTOCOL_VERSION:
+            raise DebugBridgeError(3, SCREENSHOT)
+        if timeout is not None and not 0 < timeout <= 300:
+            raise ValueError("screenshot timeout must be in (0, 300] seconds")
+        client = self.client
+        original_chunk = getattr(client, "default_timeout", 3.0)
+        restore_timeout = timeout is not None and hasattr(client, "default_timeout")
+        if restore_timeout:
+            client.default_timeout = min(original_chunk, timeout)
+        try:
+            # Port releases negotiated bulk buffers after 10 s idle (including
+            # OCR/navigation delays), so rerun FS_CAPS once per captured frame.
+            self.negotiate_fs_chunk(SCREENSHOT_MAX_CHUNK)
+            caps = self.fs_caps
+            payload_limit = getattr(client, "payload_limit", 0)
+            if (not caps or not (caps["flags"] & FS_CAPS_FLAG_READ_BULK) or
+                    caps["granted_chunk"] < SCREENSHOT_MAX_CHUNK or
+                    payload_limit < SCREENSHOT_MAX_CHUNK + 64):
+                raise DebugBridgeError(3, SCREENSHOT)
+            header, _ = self._request(SCREENSHOT)
+            if len(header) != 24:
+                raise ValueError("screenshot frame header length differs")
+            token, width, height, total, page_id, selected_row = struct.unpack("<6I", header)
+            if (not token or width != SCREENSHOT_WIDTH or height != SCREENSHOT_HEIGHT or
+                    total != SCREENSHOT_TOTAL_BYTES or total != width * height * 3):
+                raise ValueError("screenshot frame geometry or token differs")
+            deadline = None if timeout is None else time.monotonic() + timeout
+            body = bytearray()
+            while len(body) < total:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("screenshot transfer timed out")
+                    if restore_timeout:
+                        client.default_timeout = max(0.001, min(original_chunk, remaining))
+                want = min(chunk_size, total - len(body))
+                offset = len(body)
+                data, _ = self._request(
+                    SCREENSHOT, arg0=offset, arg1=want, address=token)
+                if len(data) < 16:
+                    raise ValueError("short screenshot chunk reply")
+                r_off, r_len, r_total, crc = struct.unpack_from("<4I", data)
+                chunk = data[16:]
+                if (r_off != offset or r_len != want or r_len != len(chunk) or
+                        r_total != total or
+                        (zlib.crc32(chunk) & 0xFFFFFFFF) != crc):
+                    raise ValueError("screenshot chunk header or CRC32 mismatch")
+                body.extend(chunk)
+            return {
+                "token": token, "width": width, "height": height,
+                "page_id": page_id, "selected_row": selected_row,
+                "layout": SCREENSHOT_LAYOUT, "data": bytes(body),
+            }
+        finally:
+            if restore_timeout:
+                client.default_timeout = original_chunk
 
     def probe_write(self, offset, data):
         data = bytes(data)
