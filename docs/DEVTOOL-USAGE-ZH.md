@@ -90,7 +90,7 @@ JSON 中 `dry_run=true` 仅表示预览。`steps` 记录目标、回执、实际
 ### 自动截图和中文识别
 
 只在指定画面来源、全新的 `--shots` 目录和 `--execute` 时采集。普通菜单调试无需 OCR 依赖。
-画面来源三选一：`--usb-screen`（真机 USB 直连截图，推荐）、`--scanout FILE`（QEMU 文件）或
+画面来源三选一：`--usb-screen`（真机 USB 直连截图）、`--scanout FILE`（QEMU 文件）或
 `--capture-device N`（采集卡）。
 
 macOS 使用本机 Apple Vision。安装 `python3 -m pip install Pillow pyobjc-framework-Vision` 后即可使用下方截图命令。终端中用 `python3` 并将多行命令合成一行。使用 HDMI 采集卡时还需授予运行终端摄像头权限。
@@ -109,7 +109,7 @@ python -B host/fenestra_devtools.py --usbip HOST:PORT menu-debug expect:fenestra
   --check 1:title=扩展功能 --check 1:selected=照片功能 --check 2:selected=视频功能 --check 3:selected=照片功能 --execute
 ```
 
-真机画面需要独立的视频源。连接输出菜单画面的 HDMI 采集卡，安装 `opencv-python-headless`，将 `--scanout live.bin` 换成 `--capture-device N`（已确认的采集卡编号），使用本机 USB 时去掉 `--usbip HOST:PORT`。先用 `screen` 核对来源。FDBG 不传整屏图像，工具不会自动选摄像头。采集卡须输出完整菜单，黑边、缩放、非黄色主题或其他语言可能影响识别。
+使用 HDMI 时，连接能输出完整菜单画面的采集卡并安装 `opencv-python-headless`。将 `--scanout live.bin` 换成 `--capture-device N`，其中 N 是已确认的采集卡编号。若菜单操控走本机 USB，请去掉 `--usbip HOST:PORT`。先用 `screen` 核对画面来源。黑边、缩放、非黄色主题或其他语言可能影响识别。
 
 每步在电脑上保存完整 PNG，JSON 的 `screen` 字段记录文件名、SHA-256、分辨率、OCR 文本、标题、黄色高亮区和选中项。识别在本机进行。`--check` 步号从 1 开始，`title` 和 `selected` 忽略空白后精确匹配。未指定文字断言时只记录识别结果。屏幕未匹配时最多轮询约 3 秒，保留最后一帧并停止，退出码 2。控制步骤需要画面变化时也会校验 QEMU 帧序号。独立 `screen` 只读文件最后一帧，不能证明模拟器仍在运行。
 
