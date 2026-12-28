@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 FILES = (
     ".github/workflows/devtools-sanitized-ci.yml",
+    "CHANGELOG.md",
     "docs/fenestra-dev/ARCHITECTURE.md",
     "docs/fenestra-dev/C201-ADDRESS-TABLE.md",
     "docs/fenestra-dev/PLUGIN-GUIDE.md",
@@ -118,6 +119,8 @@ README = """# Z6III C2.01 Fenestra DevTools Export
 
 This directory is a self-contained, sanitized devtools bundle aligned with the
 public `Z63-Ultra/fenestra-devtools` layout.
+
+See [the v1.0.0 release notes](CHANGELOG.md) for setup and compatibility.
 
 ## Contents
 

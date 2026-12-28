@@ -3,6 +3,8 @@
 This directory is a self-contained, sanitized devtools bundle aligned with the
 public `Z63-Ultra/fenestra-devtools` layout.
 
+See [the v1.0.0 release notes](CHANGELOG.md) for setup and compatibility.
+
 ## Contents
 
 - `AGENTS.md`: agent onboarding rules requiring docs-first development,
