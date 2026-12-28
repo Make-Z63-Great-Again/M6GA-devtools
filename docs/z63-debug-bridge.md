@@ -22,7 +22,9 @@
 - 寄存器读取是固定只读列表：`CurrentEL`、`DAIF`、`TTBR0_EL1`、
   `TTBR1_EL1`、`TCR_EL1`、`MAIR_EL1`、`VBAR_EL1`、`TPIDRRO_EL0`、
   `CNTPCT_EL0`、`CNTFRQ_EL0`。
-- 遥控按键只接受 `up/down/left/right/ok/menu/back` 七个白名单键；宿主触发
+- 遥控按键只接受 `up/down/left/right/ok/menu/back` 七个白名单键，经 `0x403f903c`
+  注入按下/释放两帧并向 GUI 事件组置位 `0x2`；Port 返回 16 B `<4I key_id, mask, 1, 0>`
+  （掩码依次为 `0x20/0x10/0x40/0x80/0x1/0x8000/0x80`）。宿主触发
   只接受 `selftest` 和 `ui-refresh`；模块健康测试只读快照已加载 WLM。
 - WLM 热开关只切换 worker 的 `runtime_enabled` 门，不卸载模块、不改卡文件、
   不加载固件、不按地址调用任意函数。
@@ -30,7 +32,8 @@
   **易失 RAM 调试槽**，不打开、不校验、不提交任何卡文件；`STATUS`/CLI 输出
   必须标为 `storage=volatile_ram`、`volatile=true`，不得称为 `GATE.CFG`。
   真正的持久门控走 `GATE_GET`/`GATE_SET`，由真实 Gate 服务写
-  `A:\FENESTRA\GATE.CFG` 并读回；主机 `GATE_SET` 仍拒绝 feature id `>= 24`。
+  `A:\FENESTRA\GATE.CFG` 并读回；主机 `GATE_SET` 拒绝 feature id `24`、`31`、`32`，
+  其余 `1..40` 中未映射到目录项的空洞 ID 由 Port 拒绝。
   两者都不是内部 NVM/Flash 写入。
 - 同一个非零 `request_id` 携带完全相同的请求时，返回缓存回复，不重复按键、
   切换模块或写卡；同号但内容不同返回 `integrity`。
@@ -39,8 +42,8 @@
 ## 前像
 
 构建器校验 C2.01 原厂 PTP hook、回调、调用点、会话字和运行时指令字；调试
-遥控入口（`0x403eddf0`、`0x403edebc`、`0x40d325a0`、`0x4017ffc4`、
-`0x40180184`）与 20 个运行时字由 `host/z63_debug_preimages.py` 固定。
+遥控入口（`0x403f903c`、`0x403eddf0`、`0x403edebc`、`0x40d325a0`、`0x4017ffc4`、
+`0x40180184`）与 24 个运行时字由 `host/z63_debug_preimages.py` 固定。
 运行前像不符时记录错误、强制关闭 PTP，并让绑定 attach 返回 `FX_INTEGRITY`。
 
 ## 线协议
@@ -62,14 +65,14 @@ FDBG v2 扩展 opcode（`17..38`，仅 `protocol=2`）：
 
 | opcode | 名称 | 性质 | 主机侧边界 |
 |---|---|---|---|
-| `17` | `GATE_GET` | 只读 | `feature_id` 为 `master` 或 `1..35` |
-| `18` | `GATE_SET` | 受控写 | 只允许 `master` 或 `1..23`，**拒绝 `>= 24`** |
+| `17` | `GATE_GET` | 只读 | `feature_id` 为 `master` 或 `1..40`（`0/6/11/16/18` 等目录空洞返回参数错误） |
+| `18` | `GATE_SET` | 受控写 | 允许 `master` 或 `1..40` 内的有效目录项；**硬拒 `24`、`31`、`32` 和空洞 ID** |
 | `19` / `20` | `DIAG_DUMP` / `DIAG_READ` | 写卡 / 只读 | `DUMP` 在卡上生成 `DIAG.TXT`，需单独批准 |
 | `21` | `FLAG_CLEAR` | 受控写 | 删除异常标记，`flag_clear(backup=True)` 先留 `.BAK` |
 | `22` / `23` | `FS_STAT` / `FS_READ_CHUNK` | 只读 | `A:\FENESTRA\` 整个子树；路径穿越/绝对路径/控制字符/保留名拒绝 |
 | `24`–`27` | `FS_WRITE_BEGIN/CHUNK/COMMIT/ABORT` | **写卡** | 需相机菜单 **「开发者模式」**（合并控制 feature id `24` 与 feature id `31`）已开；仅 `A:\FENESTRA\` 子树，必须 SHA-256 校验 + 原子替换；禁写 `BACKUP/` 与 `AUDIT.LOG` |
 | `28`–`30` | `UI_TAP` / `UI_GOTO` / `UI_STATE` | 注入 / 只读 | `TAP`、`GOTO` 只走白名单页面与按键 |
-| `31`–`35` | `FS_LIST` / `FS_DELETE` / `FS_BACKUPS` / `FS_ROLLBACK` / `FS_AUDIT` | 只读 / 受控写 | `DELETE`、`ROLLBACK` 为受控写，其余只读 |
+| `31`–`35` | `FS_LIST` / `FS_DELETE` / `FS_BACKUPS` / `FS_ROLLBACK` / `FS_AUDIT` | 只读 / 受控写 | `FS_LIST` 支持 `<48` 字节的 `A:\FENESTRA\` 内相对子目录路径（禁 `..`/绝对路径/反斜杠）；`DELETE`、`ROLLBACK` 为受控写，其余只读 |
 | `36` / `37` | `PLUGIN_RESULTS` / `FS_CAPS` | 只读 | `FS_CAPS` 协商大块传输能力（`READ_BULK` flag=1） |
 | `38` | `SCREENSHOT` | 只读（内存） | 抓取全屏菜单叠加层；要求开发者模式、后置 LCD 与受支持布局；无卡 I/O |
 
@@ -98,14 +101,15 @@ Port 会在 10 秒空闲（包括主机 OCR 或菜单导航耗时）后释放协
    `width*height` 字节为全尺寸 A8 alpha 平面。主机用 Pillow `YCbCr` 做全范围
    BT.601 转 RGB，再将 alpha 叠加到纯黑背景上，输出不透明 RGB PNG。
 
-Port 侧在显式开发者模式、后置 LCD 且为受支持菜单布局时抓取稳定的全屏菜单叠加层。
+Port 侧在显式开发者模式、后置 LCD 且当前菜单已挂载（含通过遥控按键进入的原厂子页，
+要求实时页 ID 非零）时抓取稳定的全屏菜单叠加层。
 旧版桥对 op 38 或 bulk `FS_CAPS` 返回 `unsupported` 或其他不支持错误时，
 `menu-debug` / `menu-open` 的 `--usb-screen` 会在发送任何 `UI_GOTO` / `REMOTE_KEY`
 菜单动作之前停止。
 
 USB 调试读与卡写已合并为单一菜单开关 **「开发者模式」（默认关）**；内部仍分别对应
-feature id `24`（调试桥）与 feature id `31`（卡写权限）。主机 `gate_set` 硬性拒绝 `>= 24`，所以只能在
-相机 Fenestra 菜单由人开启，主机无法远程启用。`fenestra_devtools.py
+feature id `24`（调试桥）与 feature id `31`（卡写权限）。主机 `gate_set` 硬性拒绝
+`24`、`31`、`32`，所以只能在相机 Fenestra 菜单由人开启或修改，主机无法远程启用。`fenestra_devtools.py
 doctor` 用 `gate_get` 读这两项，未开时 `gate_debug_bridge` /
 `gate_card_write` 判为不通过。扩展 opcode 在 `protocol=1` 回退模式下一律
 由主机以 `unsupported(3)` 拒绝，不会发送到相机。
@@ -346,7 +350,12 @@ python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
 - `v0.4.0-alpha.4` 的 `z63-c201` Port 通过 `camera.debug.control` v2 提供 `op 10`
   异步邮箱与零拷贝批量 FD 桥；业务协议在 `debug_bridge.wlm` 中。宿主 CLI 已对齐
   `READ_MEMORY`/`LOGS` 的 `arg0` 字段、`CONFIG_*` 16 B 记录、`REMOTE_KEY`、
-  `UI_TAP/GOTO/STATE` 输出格式以及批量写请求帧，日志游标为 uint32。旧 v2 端点明确返回参数错误时，仅读内存和日志按旧字段重试一次。
+  `UI_TAP`（请求 `arg0=norm_x`、`arg1=norm_y`、`address=action(0..2)`，回复 20 B
+  `<5I x,y,action,1,1>`）与 `GOTO/STATE` 输出格式以及批量写请求帧，日志游标为 uint32。
+  旧 v2 端点明确返回参数错误时，仅读内存和日志按旧字段重试一次。`STATUS.modules` 在 Thin Port
+  下 `active` 字段表示当前模块总数而非独立活跃统计，应以 `modules()` 或 `PLUGIN_RESULTS` 为准。
+  非幂等写/注入请求若发生 PTP `fetch` 超时，主机**绝不重发**：若任务已完成（`state=3`）则取回原结果，
+  仍在运行则取消并等待终态；端点不支持 job control 时保留 `pending` 并报错要求重连 USB。
 - 配套插件 0.3.3 使用短文件名 `dbgbrdg.wlm`，默认关闭，仅允许查询状态。需同时使用含 `FS_INSTALL` 和模块查询扩展的 Port。旧版 0.3.2 仅返回模块总数时，宿主报告不支持明细。版本号和宿主命令列表无法证明设备支持所有扩展。
 - `MODULES` 和 `PLUGIN_RESULTS` 每页至多 8 项。启动结果取自当前阶段和锁存的错误，未采集的耗时、资源和 UI 计数以 `UINT32_MAX` 表示，宿主显示 `null`。`REMOTE_TEST` 全量模式按 `arg1` 游标每页至多 24 项，宿主核对每项和本页统计。`pipeline` 默认验证 `af_overlay`，只切换已有绑定的内存开关并恢复原状态。其他模块拒绝切换。触控注入缺少已验证入口时保持关闭。
 - 上传必须带 SHA-256。覆盖或删除会先校验原件，保存 `BACKUP/XXXXXXXX.TXT` 中的目标名和摘要，再把原件移至同序号的 `.BAK`。回滚消费最新同名备份，有当前版本时先备份。旧版无摘要的备份可以列出，不能据此回滚。第二次改名失败时尝试恢复原件，双重失败报 `rollback_failed`。多次改名无法保证断电原子性。部署恢复前核对当前文件的大小和 SHA-256，拒绝删除或替换已经变化的文件。
@@ -354,7 +363,7 @@ python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
 - `v0.4.0-alpha.3` 的 `GATE.CFG` 为 24 B `FXGT4`（`<8sIII`），且支持 `B:` 或 `A:`
   活动启动盘；`tools/check_gate_cfg.py --source v0.4` 与 `tools/boot-diag-decode.py`
   已覆盖该格式。机身内部 `z63.gate` v1 IPC 目录扩展到 `35`（`safe_format=32`、
-  `dehaze=33`、`noiseflt=34`、`burst_c40=35`），部分旧版 `FDBG v2` 端点的 `gate_get` 仅支持到 `1..31`（带 32..35 的新目录项会返回参数错误），`gate_set` 硬性限制为 `1..23` 或 `master`；alpha.4 最新目录新增 36（raw_precapture）、37（nraw_opengate）和 38（item51.nlog_nr），对应掩码位 35–37。宿主查询接受 1–38，写入范围仍限 1–23 或 master。
+  `dehaze=33`、`noiseflt=34`、`burst_c40=35`），部分旧版 `FDBG v2` 端点的 `gate_get` 仅支持到 `1..31`（带新目录项会返回参数错误）。当前统一目录服务 ID 覆盖 `1..40`（含 `raw_precapture=39`、`nraw_opengate=30`、`item51.nlog_nr=40`），Port 侧 `gate_set` 接受有效目录项及 `master`，硬拒 `24`、`31`、`32` 与空洞 ID。`GATE_SET` 的 `persist=True` 会同步 `next_mask` 并等待后台保存锁释放后真实写卡，只有磁盘记录校验通过才报告成功，`persisted` 字段反映磁盘位而非内存目标值。
 - 卡目录在 `v0.4.0-alpha.3` 中新增 `FENESTRA/PLUGINS/`（插件 `.wlm`）与
   `FENESTRA/SHUTTER_SOUND/`（快门音 WAV，默认 `HAJIMI.WAV`），`tools/fenestra_deploy.py`
   与 `host/fenestra_devtools.py read-all` 均按子树递归处理。

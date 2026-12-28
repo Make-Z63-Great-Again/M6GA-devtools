@@ -143,8 +143,8 @@ class BridgeServer:
                 "<IIIIQQ", 1, 51, 2, 0, 0x0002000070000000, 0xA1001234)
             return self._reply(operation, request_id, 0, data)
         if operation == cli.REMOTE_KEY:
-            masks = {1: 1 << 5, 2: 1 << 4, 3: 1 << 6, 4: 1 << 7,
-                     5: 1 << 16, 6: 1 << 31, 7: 1 << 30}
+            masks = {1: 0x20, 2: 0x10, 3: 0x40, 4: 0x80,
+                     5: 0x1, 6: 0x8000, 7: 0x80}
             if arg0 not in masks or address or arg1:
                 return self._reply(operation, request_id, 1)
             data = struct.pack("<4I", arg0, masks[arg0], 1, 0)

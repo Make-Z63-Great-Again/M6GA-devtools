@@ -37,9 +37,11 @@ description: Operate the Z6III C2.01 controlled debug bridge CLI with JSON outpu
    拒绝控制/写命令。`status` 出现 `attached=false` 或 `modules.total=0` 时按 JSON
    `hints` 逐项排查。
 4. 只在允许范围操作：DDR 只读、256 B debug scratch、白名单按键/健康测试、
-   已加载 WLM 的运行时暂停/恢复、`GATE.CFG` 卡文件读写回读。
+   已加载 WLM 的运行时暂停/恢复、`GATE.CFG` 卡文件读写回读。`gate_set` 可改
+   `1..40` 内有效目录项，但严禁修改 `24`（开发者模式）、`31`（写卡）、`32`（格卡保护），
+   这三项只能由人在相机菜单操作；`gate-set` 须先确认用户批准，不能靠它打开开发者模式。
 5. 保持同一错误重试的 `request_id` 幂等；同号不同内容应得到 `integrity`，
-   不要绕过协议直接重放副作用。
+   不要绕过协议直接重放副作用。遇到 USB/PTP 超时先按错误提示重连，绝不盲重发写请求。
 6. Windows WPD 默认优先 comtypes，不可用或 COM 模式冲突时自动回退纯
    ctypes vtable 驱动，无 Nikon WPD 接口时自动回退纯 ctypes WinUSB；
    WPD 与 WinUSB 均可零外部依赖直连（严格只读、禁写 Flash）。

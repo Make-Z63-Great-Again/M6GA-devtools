@@ -1,8 +1,9 @@
 """Pinned C2.01 stock windows used by the controlled debug bridge.
 
-The remote-key path calls the stock GUI event_group/event_set pair directly.
-Its entry windows and both native setters are hashed at build time and their
-first instruction words are checked again before every PTP debug request.
+The remote-key path calls the stock key-input enqueue function plus the GUI
+event_group/event_set pair. Their entry windows and native setters are hashed
+at build time and their first instruction words are checked again before every
+PTP debug request.
 Rows outside stage-6 mapped EG/DDR are classified deferred + host-verified
 (flags 0x3) by the shared item51 preimage policy.
 """
@@ -27,6 +28,8 @@ WINDOWS = (
      "c9760d5341f41a8b0175ce94fd5de6cbdc6db94e18ff50ec96227d9343122a82"),
     ("remote.event_set_irq_native", 0x40180184, 32,
      "c9760d5341f41a8b0175ce94fd5de6cbdc6db94e18ff50ec96227d9343122a82"),
+    ("remote.key_enqueue", 0x403F903C, 16,
+     "01d21dd84c45f826f89d5746a9bf3478923640c4f490181ff752b3a1b6862202"),
 )
 
 RUNTIME_CHECKS = (
@@ -40,6 +43,8 @@ RUNTIME_CHECKS = (
     (0x4017FFCC, 0xA90257F6), (0x4017FFD0, 0xA9034FF4),
     (0x40180184, 0xA9BC67FE), (0x40180188, 0xA9015FF8),
     (0x4018018C, 0xA90257F6), (0x40180190, 0xA9034FF4),
+    (0x403F903C, 0xA9BC7BFD), (0x403F9040, 0xA9015FF8),
+    (0x403F9044, 0xA90257F6), (0x403F9048, 0xA9034FF4),
 )
 
 def verify(original):

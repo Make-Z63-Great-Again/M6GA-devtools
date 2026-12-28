@@ -66,6 +66,7 @@ FILES = (
     "tests/test_debug_cli_smoke.py",
     "tests/test_debug_trace_analyzer.py",
     "tests/test_devtool_fastio_compat.py",
+    "tests/test_debug_cli_devtool_fixes.py",
     "tests/test_boot_diag_decode.py",
     "tests/test_check.py",
     "tests/test_check_gate_cfg.py",
@@ -227,9 +228,11 @@ camera and reports `selected_backend` (`wpd`, `winusb` or null),
   `A:\\FENESTRA\\GATE.CFG` and, via `host/fenestra_devtools.py`, allow-listed
   files under `A:\\FENESTRA\\`. They are gated by attachment, preimage checks,
   whitelist and idempotent request IDs.
-- Card writes need the camera-side `Card write` gate (feature id `31`, default
-  off). Host `gate_set` rejects feature ids `>= 24`, so neither card write nor
-  the USB debug bridge (feature id `24`) can be enabled remotely.
+- Card writes need the camera-side Developer Mode switch (default off, arms
+  feature id `24` and feature id `31`). Host `gate_set` hard-rejects feature ids `24`, `31`,
+  and `32`, so developer mode, card write, and format protection can only be
+  changed in the camera menu. Other catalog features `1..40` are accepted only
+  when mapped to a non-hole catalog entry.
 """
 
 

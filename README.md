@@ -119,6 +119,7 @@ camera and reports `selected_backend` (`wpd`, `winusb` or null),
   files under `A:\FENESTRA\`. They are gated by attachment, preimage checks,
   whitelist and idempotent request IDs.
 - Card writes are controlled by the merged camera-side Developer Mode switch
-  (default off; arms both debug bridge feature id `24` and card write feature id `31`). Host
-  `gate_set` rejects feature ids `>= 24`, so neither card write nor the USB
-  debug bridge (feature id `24`) can be enabled remotely.
+  (default off; arms debug bridge feature id `24` and card write feature id `31`). Host
+  `gate_set` hard-rejects feature ids `24`, `31`, and `32`, so developer mode,
+  card write, and format protection cannot be enabled remotely. Other catalog
+  features `1..40` are allowed only for non-hole entries.

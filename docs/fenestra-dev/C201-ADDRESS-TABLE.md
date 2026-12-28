@@ -54,12 +54,18 @@
 | UI poll | `0x403e9510` | 55 槽定时器 poll，不消费事件位图 | 静态核准 |
 | event_group | `0x403eddf0` | 返回 GUI 事件句柄槽 `0xa03420da8` | 构建门禁 |
 | event_set | `0x403edebc` | handle-aware setter；事件置位必须走此入口 | 构建门禁 |
+| key_input_enqueue | `0x403f903c` | 按键输入状态合成并入队（按下+释放两帧）；arg0=按下掩码 4 字、arg1=释放掩码 4 字（不可为 NULL） | 构建门禁 |
 | current_page | `0x403ee214` | 无参当前页访问器 | 静态核准 |
 | 安全唤醒位 | `0x00200000` | bit 21，仅唤醒，不当按键分发 | 常量 |
 
 `0x4017ffc4` 是裸 event setter，不是 handle-aware 入口；句柄槽必须经
 `0x403edebc`。不要将 C2.02 的 `*(void **)0xa03420cf8` 或
 `0x403be714` 冒充 C2.01 的 current_page/navigate。
+遥控按键走 `0x403f903c(press, release, NULL, NULL, 0)` 入队输入帧后，仅对
+`0x403eddf0()` 返回的 GUI 事件组置位 `0x2`（bit 1，与硬件 IRQ 一致）；**严禁**把按键掩码
+直接发给事件组或置 bit 0/`0x11`（会导致退出菜单）。已核准掩码：`up=0x20`、`down=0x10`、
+`left=0x40`、`right=0x80`（均在 word0），`ok=0x1`、`menu=0x8000`、`back=0x80`（均在 word1，
+`back` 返回上级菜单而非关闭整个菜单）。
 
 ## RTOS 与 MMU
 

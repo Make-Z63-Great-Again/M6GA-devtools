@@ -70,6 +70,10 @@ class MockFdbgV2Server:
             "LOGS": [
                 ("BOOT.LOG", 512, 0),
             ],
+            "PORTS/CFG": [
+                ("CFG01.BIN", 64, 0),
+            ],
+            "A" * 20: [],
         }
         self.plugins = [
             (f"mod{i:02d}.wlm", 3, 0, 1, 10 + i, 0, 1, 0, 1)
@@ -330,7 +334,12 @@ class DevtoolFastIoCompatTests(unittest.TestCase):
         self.assertEqual(code_sub, 0)
         self.assertEqual(doc_sub["result"]["entries"][0]["name"], "BOOT.LOG")
 
-        for bad in ("A/B", "A\\B", "..", "CON", "X" * 13, "bad dir"):
+        nested = self.bridge.card_list("PORTS/CFG")
+        self.assertEqual(nested["total"], 1)
+        self.assertEqual(nested["entries"][0]["name"], "CFG01.BIN")
+        self.assertEqual(self.bridge.card_list("A" * 20)["total"], 0)
+
+        for bad in ("A\\B", "..", "../A", "A//B", "/A", "A/", "CON", "X" * 48, "bad dir"):
             with self.assertRaises(ValueError, msg=bad):
                 self.bridge.card_list(bad)
 

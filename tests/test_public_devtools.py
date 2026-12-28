@@ -121,15 +121,23 @@ class PublicDevtoolsTests(unittest.TestCase):
                                              0, 24, 1, 0, 0) + struct.pack("<6I", arg0, 1, 0, 1, 0, 0)
                 return (reply,) + struct.unpack_from("<4sHHIIIIII", reply)
             exchange.side_effect = echo
-            for feature_id in (24, 31, 35, 36, 37, 38):
+            for feature_id in (24, 31, 32):
                 bridge.gate_get(feature_id)
                 with self.assertRaises(ValueError):
                     bridge.gate_set(feature_id, True)
+            for feature_id in (25, 30, 33, 35, 39, 40):
+                bridge.gate_get(feature_id)
+                bridge.gate_set(feature_id, True)
+            for feature_id in (0, 41):
+                with self.assertRaises(ValueError):
+                    bridge.gate_set(feature_id, True)
             with self.assertRaises(ValueError):
-                bridge.gate_get(39)
+                bridge.gate_get(41)
         self.assertEqual([call.args[1] for call in exchange.call_args_list],
-                         [cli.GATE_GET] * 6)
-        self.assertEqual([call.args[3] for call in exchange.call_args_list], [24, 31, 35, 36, 37, 38])
+                         [cli.GATE_GET, cli.GATE_GET, cli.GATE_GET] +
+                         [cli.GATE_GET, cli.GATE_SET] * 6)
+        self.assertEqual([call.args[3] for call in exchange.call_args_list],
+                         [24, 31, 32] + [v for fid in (25, 30, 33, 35, 39, 40) for v in (fid, fid)])
 
         for relative in ("README.md", "docs/z63-debug-bridge.md",
                          "docs/fenestra-dev/ARCHITECTURE.md"):

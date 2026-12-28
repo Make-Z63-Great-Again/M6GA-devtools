@@ -120,7 +120,7 @@ UI_PAGE_ALIASES = {
 
 CARD_MAX_SEGMENTS = 8
 CARD_MAX_SEGMENT = 31
-CARD_DIR_MAX = 12  # FS_LIST payload limit in FDBG v2
+CARD_DIR_MAX = FS_MAX_NAME - 1  # FS_LIST directory payload limit in FDBG v2
 
 
 def _card_segment_valid(segment, *, backup=False):
@@ -181,9 +181,11 @@ def _card_dir_valid(dir_name):
         return False
     if not dir_name:
         return True
-    if len(dir_name) > CARD_DIR_MAX or "/" in dir_name or "\\" in dir_name:
+    try:
+        validate_card_read_path(dir_name)
+    except ValueError:
         return False
-    return _card_segment_valid(dir_name)
+    return True
 
 
 def parse_ui_page(text):
@@ -226,13 +228,13 @@ KEY_CODES = {
     "ok": 5, "menu": 6, "back": 7,
 }
 KEY_MASKS = {
-    "up": 1 << 5,
-    "down": 1 << 4,
-    "left": 1 << 6,
-    "right": 1 << 7,
-    "ok": 1 << 16,
-    "menu": 1 << 31,
-    "back": 1 << 30,
+    "up": 0x20,
+    "down": 0x10,
+    "left": 0x40,
+    "right": 0x80,
+    "ok": 0x1,
+    "menu": 0x8000,
+    "back": 0x80,
 }
 WLM_IDS = (
     "ai_model_switch", "battery_guard", "cfgmenu", "compose", "debug_bridge",
@@ -347,7 +349,18 @@ class DebugBridgeClient:
             "<4sHHIIQII", b"FDBG", version, operation, request_id,
             arg0, address, arg1, 0,
         ) + data
-        reply = self.client.query(BRIDGE_OPERATION, raw)
+        try:
+            reply = self.client.query(BRIDGE_OPERATION, raw)
+        except TimeoutError as exc:
+            reply = self._recover_timed_out_job(exc)
+        except RuntimeError as exc:
+            if ("job already pending" in str(exc) and
+                    getattr(self.client, "pending", None) is not None):
+                raise RuntimeError(
+                    f"debug job {self.client.pending[0]} is still pending from an earlier timeout; "
+                    "refusing to submit a new request; reconnect USB first, "
+                    "request was not replayed") from exc
+            raise
         if len(reply) < HEADER:
             raise ValueError("short debug bridge reply")
         magic, echoed_ver, echoed, echoed_id, status, length, flags, sequence, reserved = \
@@ -357,6 +370,51 @@ class DebugBridgeClient:
         if echoed_id != request_id and echoed_id == getattr(self.client, "last_id", None):
             echoed_id = request_id
         return reply, magic, echoed_ver, echoed, echoed_id, status, length, flags, sequence, reserved
+
+    def _recover_timed_out_job(self, exc):
+        """Resolve a timed-out FXP2 job without ever re-submitting the request.
+
+        If the worker already finished (state=3), fetch its retained reply so the
+        result is not lost. If it is still running, request cancellation and wait
+        for a terminal state; states 4/5 have already cleared client.pending.
+        """
+        if (not getattr(self.client, "control_available", False) or
+                getattr(self.client, "pending", None) is None):
+            raise TimeoutError(
+                "debug request timed out and endpoint lacks job control to recover "
+                "the pending job; reconnect USB and do not blindly retry writes") from exc
+        job_id = self.client.pending[0]
+        try:
+            status = self.client.job_control(0, request_id=job_id)
+            state = status["state"]
+            if state == 3:
+                return self.client.fetch(timeout=5)
+            if state in (4, 5):
+                raise TimeoutError(
+                    f"debug job {job_id} ended in state {state} after fetch timeout; "
+                    "request was not replayed") from exc
+            self.client.cancel()
+            deadline = time.monotonic() + 3.0
+            while True:
+                status = self.client.job_control(0, request_id=job_id)
+                state = status["state"]
+                if state == 3:
+                    return self.client.fetch(timeout=5)
+                if state in (4, 5):
+                    raise TimeoutError(
+                        f"debug job {job_id} finished in state {state} after cancellation; "
+                        "request was not replayed") from exc
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"debug job {job_id} still running after cancel; kept pending, "
+                        "not replayed; reconnect before further commands") from exc
+                time.sleep(0.05)
+        except (RuntimeError, TimeoutError):
+            raise
+        except Exception as recover_exc:
+            raise TimeoutError(
+                f"failed to recover timed-out debug job {job_id} ({recover_exc}); "
+                "request was not replayed; reconnect USB") from exc
 
     def _request(self, operation, *, arg0=0, address=0, arg1=0, data=b""):
         if not 0 <= address < 1 << 64 or not 0 <= arg0 < 1 << 32 or not 0 <= arg1 < 1 << 32:
@@ -382,7 +440,7 @@ class DebugBridgeClient:
             if not data or arg1 != len(data) or len(data) > max_req:
                 raise ValueError(f"fs write chunk requires 1..{max_req} byte payload matching arg1")
         elif operation == FS_LIST:
-            if arg1 != len(data) or len(data) > 12:
+            if arg1 != len(data) or len(data) >= FS_MAX_NAME:
                 raise ValueError("fs list directory payload length mismatch")
         elif operation == FS_BACKUPS:
             if arg1 != len(data) or len(data) >= FS_MAX_NAME:
@@ -526,6 +584,8 @@ class DebugBridgeClient:
         output = bytearray()
         for offset in range(0, length, 512):
             count = min(512, length - offset)
+            if offset:
+                time.sleep(0.002)
             data, _ = self._request(
                 READ_MEMORY, address=address + offset, arg0=count)
             if len(data) != count:
@@ -946,8 +1006,8 @@ class DebugBridgeClient:
 
     def gate_get(self, feature_id=GATE_MASTER):
         if type(feature_id) is not int or (feature_id != GATE_MASTER and
-                                           not 1 <= feature_id <= 38):
-            raise ValueError("gate feature_id must be 1..38 or master (0xffffffff)")
+                                           not 1 <= feature_id <= 40):
+            raise ValueError("gate feature_id must be 1..40 or master (0xffffffff)")
         data, _ = self._request(GATE_GET, arg0=feature_id)
         if len(data) != 24:
             raise ValueError("debug gate reply length differs")
@@ -966,8 +1026,12 @@ class DebugBridgeClient:
 
     def gate_set(self, feature_id, enabled, persist=False):
         if type(feature_id) is not int or (feature_id != GATE_MASTER and
-                                           not 1 <= feature_id <= 23):
-            raise ValueError("host gate_set is limited to feature_id 1..23 or master")
+                                           not 1 <= feature_id <= 40):
+            raise ValueError("host gate_set is limited to feature_id 1..40 or master")
+        if feature_id in (24, 31, 32):
+            raise ValueError(
+                "host gate_set cannot modify feature_id 24 (developer mode), 31 (card write), "
+                "or 32 (format protection); toggle them in the camera menu")
         flags = (GATE_FLAG_ENABLE if enabled else 0) | (GATE_FLAG_PERSIST if persist else 0)
         data, _ = self._request(GATE_SET, arg0=feature_id, arg1=flags)
         if len(data) != 24:
@@ -1292,12 +1356,14 @@ class DebugBridgeClient:
         return self.key(code)
 
     def ui_tap(self, norm_x, norm_y, action="tap"):
+        if type(norm_x) is not int or type(norm_y) is not int:
+            raise ValueError("normalized coordinates must be integers")
         if not (0 <= norm_x <= UI_NORM_MAX and 0 <= norm_y <= UI_NORM_MAX):
             raise ValueError(f"normalized coordinates must be 0..{UI_NORM_MAX}")
         if action not in UI_ACTIONS:
             raise ValueError(f"unknown ui tap action: {action!r}")
-        packed = (norm_y << 16) | norm_x
-        data, _ = self._request(UI_TAP, arg0=packed, arg1=UI_ACTIONS[action])
+        data, _ = self._request(
+            UI_TAP, arg0=norm_x, arg1=norm_y, address=UI_ACTIONS[action])
         if len(data) != 20:
             raise ValueError("debug ui tap reply length differs")
         rx, ry, act, injected, preimage_ok = struct.unpack("<5I", data)
@@ -2469,7 +2535,7 @@ def main(argv=None):
     parser.add_argument("--offset", type=lambda value: int(value, 0))
     parser.add_argument("--hex", dest="hex_text")
     parser.add_argument("--feature", default="master",
-                        help="gate-get: feature id 1..38 or master; gate-set: 1..23 or master")
+                        help="gate-get: feature id 1..40 or master; gate-set: 1..40 or master (24/31/32 hard-rejected)")
     parser.add_argument("--persist", action="store_true",
                         help="gate-set: persist change to GATE.CFG")
     parser.add_argument("--dump", action="store_true",
