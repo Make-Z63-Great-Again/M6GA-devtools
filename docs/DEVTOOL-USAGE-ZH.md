@@ -115,14 +115,14 @@ python -B host/fenestra_devtools.py --usbip HOST:PORT menu-debug expect:fenestra
 
 ### USB 直连截图（`--usb-screen`）
 
-`--usb-screen` 通过 FDBG v2 `SCREENSHOT(38)` 直接从相机内存读取 Port 抓取的全屏菜单叠加层，
-**不需要 HDMI 采集卡、不需要开模拟器，也不做任何存储卡读写**。仅依赖 Pillow 做像素解码与 PNG 保存
-（OCR 断言仍按上文安装 Windows OCR / macOS Vision 依赖）。
+`--usb-screen` 通过 FDBG v2 `SCREENSHOT(38)` 读取后置 LCD 的 1024×682 菜单图层。
+透明区域在电脑端叠到黑底上，取景视频层不参与合成。只接 USB 数据线即可采集，
+截图路径不读写存储卡。请按上文安装 Pillow 和本机 OCR 依赖。
 
 前提条件：
 
-- 相机已手动开启 **开发者模式**（`GATE_GET(24)` 的 `master_on` 与 `armed` 均为真），且 Port 支持 op 38。
-- 当前为后置 LCD 显示且处于 Port 支持的菜单布局（编辑框、非菜单画面等会被 Port 拒绝）。
+- 相机已启用 USB 调试桥及 **开发者模式**（`GATE_GET(24)` 的 `master_on` 与 `armed` 均为真），且 Port 和调试桥插件均支持截图操作。
+- 当前为后置 LCD 显示且处于 Port 支持的普通菜单布局。执行前退出编辑框或确认框。
 - 显式传 `--usb-screen --shots NEW_DIR --execute`，缺任一项只做离线预览或直接拒绝，绝不打开相机。
 - `--usb-screen` 与 `--scanout` / `--capture-device` 互斥。
 
