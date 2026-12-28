@@ -17,8 +17,9 @@ import zlib
 from ptp_client import Client, PtpError
 from z63_debug_cli import (
     BRIDGE_OPERATION, DebugBridgeClient, DebugBridgeError,
+    _connection_hint,
     FS_CHUNK, FS_MAX_FILE_BYTES, FS_MAX_TOTAL_BYTES,
-    parse_ui_page, validate_card_name, validate_card_read_path,
+    MENU_PAGES, parse_ui_page, validate_card_name, validate_card_read_path,
 )
 from fenestra_card_ptp import (
     CardPtpError, DEFAULT_CHUNK, MAX_STANDARD_OBJECT, StandardCardReader,
@@ -518,7 +519,7 @@ def _menu_plan(steps):
         action = parts[0]
         if action in ("goto", "expect") and len(parts) in (2, 3):
             page = parse_ui_page(parts[1])
-            if page != 690 and not 0x7000 <= page <= 0x7018:
+            if page != 690 and not 0x7000 <= page <= 0x7019:
                 raise ValueError(f"page outside menu navigation whitelist: {step}")
             row = int(parts[2]) if len(parts) == 3 else None
         elif action in ("up", "down") and len(parts) == 2 and page is not None:
@@ -542,9 +543,23 @@ def _menu_snapshot(bridge, required):
 
 
 def command_menu_debug(args):
-    screen_only = args.steps == ["screen"]
-    plan = [{"action": "screen"}] if screen_only else _menu_plan(args.steps)
     source = args.scanout is not None or args.capture_device is not None
+    direct = args.command == "menu-open"
+    screen_only = not direct and args.steps == ["screen"]
+    if direct:
+        pages = [{"name": name, "title": title, "page_id": page}
+                 for name, (page, title) in MENU_PAGES.items()]
+        if args.list:
+            if args.target or args.execute or source or args.shots or args.check:
+                raise ValueError("use menu-open --list by itself")
+            return {"ok": True, "command_is_read_only": True, "pages": pages}
+        target = (args.target or "").strip().lower()
+        match = next((p for p in pages if target in (p["name"], p["title"].lower())), None)
+        if not match:
+            raise ValueError("unknown menu target, see menu-open --list")
+        plan = [{"action": "goto", **match, "selected_row": None}]
+    else:
+        plan = [{"action": "screen"}] if screen_only else _menu_plan(args.steps)
     if source != bool(args.shots) or (screen_only or args.check) and not source:
         raise ValueError("use --shots NEW_DIR with --scanout FILE or --capture-device INDEX")
     if args.capture_device is not None and args.capture_device < 0:
@@ -583,15 +598,23 @@ def command_menu_debug(args):
         return report
     with open_session(args) as (_, _, bridge, _):
         status = _status_document(bridge)
-        for field in ("enabled", "attached", "preimage_ok", "menu_snapshot_ready"):
+        for field in ("attached", "preimage_ok", "menu_snapshot_ready"):
             if not status.get(field):
                 raise RuntimeError(f"menu requires bridge {field}")
+        if not direct and not status.get("enabled"):
+            raise RuntimeError("menu-debug requires bridge enabled")
         required = ["live_page", "menu_installed", "preimage_ok", "master_on"]
         if "goto" in actions:
             required.append("ui_goto_confirmed")
         if actions & {"up", "down"}:
             required.append("ui_key_confirmed")
         state = report["initial"] = _menu_snapshot(bridge, required)
+        already_there = direct and state["page_id"] == plan[0]["page_id"]
+        if direct and not already_there:
+            # The WLM's enabled flag is separate from the Port's live developer gate.
+            gate = bridge.gate_get(BRIDGE_FEATURE_ID)
+            if not gate["master_on"] or not gate["armed"]:
+                raise RuntimeError("menu-open requires Developer Mode in Fenestra > System")
         for index, step in enumerate(plan, 1):
             action, page, row = step["action"], step["page_id"], step["selected_row"]
             result = {"step": index, **step, "ok": False}
@@ -608,7 +631,10 @@ def command_menu_debug(args):
                 if screen and args.scanout and (action in ("up", "down") or
                                                action == "goto" and state["page_id"] != page):
                     previous = screen.frame()[1]["sequence"]
-                if action == "goto":
+                if already_there:
+                    report["command_is_read_only"] = result["already_there"] = True
+                    result["actual"] = state
+                elif action == "goto":
                     ack = result["ack"] = bridge.ui_goto(page)
                     if not ack["accepted"] or not ack["preimage_ok"]:
                         raise RuntimeError("menu navigation rejected")
@@ -618,7 +644,7 @@ def command_menu_debug(args):
                     result["ack"] = bridge.ui_key(action)
                 # An acknowledgement is not a UI transition. Retry reads only.
                 deadline = time.monotonic() + 2.0
-                while True:
+                while not already_there:
                     state = result["actual"] = _menu_snapshot(bridge, required)
                     if state["page_id"] == page and (row is None or state["selected_row"] == row):
                         break
@@ -893,12 +919,17 @@ def build_parser():
                           help="preview or run controlled menu navigation with live assertions")
     menu.add_argument("steps", nargs="+", metavar="STEP",
                       help="goto:PAGE[:ROW], expect:PAGE[:ROW], up:ROW, down:ROW or standalone screen")
-    source = menu.add_mutually_exclusive_group()
-    source.add_argument("--scanout", type=Path, help="QEMU Z63LIVE1 LCD file")
-    source.add_argument("--capture-device", type=int, help="explicit HDMI/USB video capture index")
-    menu.add_argument("--shots", type=Path, help="new local folder for per-step PNGs and OCR")
-    menu.add_argument("--check", action="append", default=[], help="STEP:title=TEXT or STEP:selected=TEXT")
-    menu.add_argument("--execute", action="store_true", help="connect and run (default: offline preview)")
+    direct = sub.add_parser("menu-open", allow_abbrev=False,
+                            help="open a named menu directly and verify the live page without key presses")
+    direct.add_argument("target", nargs="?", help="English name or Chinese title from --list")
+    direct.add_argument("--list", action="store_true", help="list known targets offline")
+    for command in (menu, direct):
+        source = command.add_mutually_exclusive_group()
+        source.add_argument("--scanout", type=Path, help="QEMU Z63LIVE1 LCD file")
+        source.add_argument("--capture-device", type=int, help="explicit HDMI/USB video capture index")
+        command.add_argument("--shots", type=Path, help="new local folder for per-step PNGs and OCR")
+        command.add_argument("--check", action="append", default=[], help="STEP:title=TEXT or STEP:selected=TEXT")
+        command.add_argument("--execute", action="store_true", help="connect and run (default: offline preview)")
 
     deploy = sub.add_parser("deploy", help="guarded multi-file deploy with backup and rollback state")
     deploy.add_argument("--item", action="append", metavar="NAME=LOCAL")
@@ -927,6 +958,7 @@ def main(argv=None):
         "diagnose": command_diagnose,
         "smoke": command_smoke,
         "menu-debug": command_menu_debug,
+        "menu-open": command_menu_debug,
         "deploy": command_deploy,
         "conclude": command_conclude,
     }
@@ -945,6 +977,8 @@ def main(argv=None):
         error = {"type": type(exc).__name__, "message": str(exc)}
         if isinstance(exc, (DebugBridgeError, PtpError)):
             error["status"] = exc.status if hasattr(exc, "status") else exc.code
+            if isinstance(exc, PtpError) and exc.code == 0x2005:
+                error["hint"] = _connection_hint(exc)
         document = {"ok": False, "command": args.command, "error": error,
                     "flash_write_enabled": False, "nvm_write_enabled": False,
                     "firmware_write_enabled": False,

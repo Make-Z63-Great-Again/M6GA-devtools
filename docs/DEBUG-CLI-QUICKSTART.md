@@ -18,6 +18,7 @@ z63dbg status
 所有成功输出共用信封：`{"command","read_only","firmware":"C 2.01","payload_limit","result"}`；带身份信息时可能多 `model`。B 版没有顶层 `ok`，异常直接为非零退出和 Python 报错。`read_only` 是 CLI 分类，个别无写命令（如不带 `--dump` 的 `diag-read`）仍显示 `false`。
 
 **入口映射。** `host/z63_debug_cli.py` 提供 `ui-state`、`ui-goto`、`ui-key` 等单步命令。
+在普通菜单页运行 `python -B host/fenestra_devtools.py menu-open 视频功能 --execute` 可[按名称直达并核对页号](DEVTOOL-USAGE-ZH.md#按名称直达菜单)，用 `menu-open --list` 离线查看目标。
 `host/fenestra_devtools.py menu-debug` 支持[按路径自动调试菜单](DEVTOOL-USAGE-ZH.md#菜单自动调试)，默认仅离线预览。
 两个入口共用 `DebugBridgeClient`。在 `host/fenestra_devtools.py` 中，`doctor` 读 gate（master、`24`、`31`），
 `diagnose` 调 `diag_read(dump=False)`，`list`/`backups`/`audit` 只读，

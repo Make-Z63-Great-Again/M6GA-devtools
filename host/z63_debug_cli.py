@@ -17,7 +17,7 @@ import sys
 import time
 import zlib
 
-from ptp_client import Client
+from ptp_client import Client, PtpError
 
 BRIDGE_OPERATION = 10
 PROTOCOL_VERSION = 2
@@ -90,17 +90,25 @@ FS_CHECK_CRC32 = 1
 FS_CHECK_SHA256 = 2
 UI_NORM_MAX = 10000
 UI_ACTIONS = {"tap": 0, "press": 1, "release": 2}
+# Standalone C2.01 pages only. Plugin subpages can require a parent selection.
+MENU_PAGES = {
+    "setup": (690, "设定菜单"),
+    "fenestra": (0x7000, "扩展功能"),
+    "apps": (0x7001, "扩展应用"),
+    "photo": (0x7010, "照片功能"),
+    "video": (0x7011, "视频功能"),
+    "assist": (0x7017, "通用功能"),
+    "focus": (0x7012, "对焦与识别"),
+    "other": (0x7019, "其他功能"),
+    "system": (0x7013, "系统设置"),
+    "about": (0x7016, "关于 Fenestra"),
+}
 UI_PAGE_ALIASES = {
-    "setup": 690,
-    "fenestra": 0x7000,
+    **{name: page for name, (page, _) in MENU_PAGES.items()},
+    # Keep legacy aliases for low-level clients and older Ports.
     "h265": 0x7004,
     "nraw": 0x7005,
     "desqueeze": 0x7006,
-    "photo": 0x7010,
-    "video": 0x7011,
-    "focus": 0x7012,
-    "system": 0x7013,
-    "assist": 0x7017,
     "debug": 0x7018,
 }
 
@@ -176,6 +184,9 @@ def parse_ui_page(text):
     key = str(text).strip().lower()
     if key in UI_PAGE_ALIASES:
         return UI_PAGE_ALIASES[key]
+    for page, title in MENU_PAGES.values():
+        if key == title.lower():
+            return page
     return int(key, 0)
 
 STATUS_NAMES = {
@@ -926,6 +937,8 @@ class DebugBridgeClient:
         if len(data) != 24:
             raise ValueError("debug gate reply length differs")
         fid, master_on, armed, visible, persisted, reserved = struct.unpack("<6I", data)
+        if fid != feature_id or master_on > 1 or (fid != GATE_MASTER and armed > 1):
+            raise ValueError("debug gate reply identity or flags differ")
         if reserved:
             raise ValueError("debug gate reply reserved non-zero")
         return {
@@ -1606,7 +1619,11 @@ def _status_hints(status):
 
 def _connection_hint(error):
     text = str(error).lower()
-    if "unsupported" in text or "read_only_v1" in text:
+    if isinstance(error, PtpError) and error.code == 0x2005:
+        return "Camera rejected this PTP operation. Check that the current boot provides the Fenestra FXP2 endpoint."
+    if isinstance(error, DebugBridgeError) and error.status == 3 and error.operation == MODULES:
+        return "Module details unavailable on this endpoint. Use status for module counts."
+    if "read_only_v1" in text:
         return ("Connected endpoint uses read-only protocol v1; remote control and write "
                 "commands require protocol v2.")
     if "short debug bridge reply" in text or "reply identity differs" in text:
@@ -1668,6 +1685,28 @@ def _system_drive_path():
         drive = os.environ.get("SystemDrive", "C:").rstrip("\\/")
         return drive + os.sep
     return os.sep
+
+
+def _diagnose_transports(serial, device_index):
+    if sys.platform == "darwin" or sys.platform.startswith("linux"):
+        from ptp_usb import UsbPtp
+        info = {"platform": sys.platform, "bus": "USB", "backend": "pyusb", "hints": []}
+        try:
+            number = UsbPtp(serial=serial, device_index=device_index).diagnose()
+            info.update(ready=True, interface=number, nikon_interfaces=1)
+        except Exception as error:
+            hint = "Install PyUSB and libusb, then check Nikon USB/PTP mode and device selection."
+            info.update(ready=False, error_kind=type(error).__name__, hints=[hint])
+        return {"pyusb": info}
+    from ptp_wpd import diagnose_wpd
+    from ptp_winusb import diagnose_winusb
+    reports = {}
+    for name, probe in (("wpd", diagnose_wpd), ("winusb", diagnose_winusb)):
+        try:
+            reports[name] = probe(serial=serial, device_index=device_index)
+        except Exception as error:
+            reports[name] = {"ready": False, "error": str(error), "hints": [_connection_hint(error)]}
+    return reports
 
 
 def run_doctor(*, serial=None, device_index=None, magpie_usage_path=None,
@@ -1757,35 +1796,16 @@ def run_doctor(*, serial=None, device_index=None, magpie_usage_path=None,
             "threshold_mb": max_usage_mb,
         }
 
-    try:
-        from ptp_wpd import diagnose_wpd
-        wpd = diagnose_wpd(serial=serial, device_index=device_index)
-    except Exception as error:
-        wpd = {"ready": False, "error": str(error), "hints": [_connection_hint(error)]}
-    try:
-        from ptp_winusb import diagnose_winusb
-        winusb = diagnose_winusb(serial=serial, device_index=device_index)
-    except Exception as error:
-        winusb = {"ready": False, "error": str(error), "hints": [_connection_hint(error)]}
-    selected = "wpd" if wpd.get("ready") else ("winusb" if winusb.get("ready") else None)
-    backends = {
-        "status": "ok" if selected else "warn",
-        "selected_backend": selected,
-        "wpd": {
-            "ready": bool(wpd.get("ready")),
-            "backend": wpd.get("backend"),
-            "nikon_interfaces": wpd.get("nikon_interfaces", 0),
-            "error": wpd.get("error"),
-        },
-        "winusb": {
-            "ready": bool(winusb.get("ready")),
-            "nikon_interfaces": winusb.get("nikon_interfaces", 0),
-            "error": winusb.get("error"),
-        },
-    }
+    reports = _diagnose_transports(serial, device_index)
+    selected = next((k for k, info in reports.items() if info.get("ready")), None)
+    backends = {"status": "ok" if selected else "warn", "selected_backend": selected}
+    for name, info in reports.items():
+        backends[name] = {"ready": bool(info.get("ready")), "backend": info.get("backend"),
+                          "nikon_interfaces": info.get("nikon_interfaces", 0),
+                          "error": info.get("error") or info.get("error_kind")}
     if not selected:
         warnings.append(
-            "No Nikon WPD or WinUSB interface is currently ready; reconnect the camera "
+            "No Nikon PTP interface is currently ready; reconnect the camera "
             "or run `diagnose` for detailed backend hints.")
 
     return {
@@ -2626,25 +2646,15 @@ def main(argv=None):
             device_index=args.device_index,
             detach_kernel_driver=args.detach_kernel_driver,
         )
-        from ptp_wpd import diagnose_wpd
-        from ptp_winusb import diagnose_winusb
-        try:
-            wpd = diagnose_wpd(
-                serial=options["serial"], device_index=options["device_index"])
-        except Exception as error:
-            wpd = {"ready": False, "error": str(error), "hints": [_connection_hint(error)]}
-        try:
-            winusb = diagnose_winusb(
-                serial=options["serial"], device_index=options["device_index"])
-        except Exception as error:
-            winusb = {"ready": False, "error": str(error), "hints": [_connection_hint(error)]}
-        selected = "wpd" if wpd.get("ready") else ("winusb" if winusb.get("ready") else None)
-        result = dict(wpd)
-        result["winusb"] = winusb
+        reports = _diagnose_transports(options["serial"], options["device_index"])
+        selected = next((k for k, info in reports.items() if info.get("ready")), None)
+        result = dict(next(iter(reports.values())))
+        if "winusb" in reports:
+            result["winusb"] = reports["winusb"]
+            if not result.get("hints") and reports["winusb"].get("hints"):
+                result["hints"] = list(reports["winusb"]["hints"])
         result["selected_backend"] = selected
         result["ready"] = bool(selected)
-        if not result.get("hints") and winusb.get("hints"):
-            result["hints"] = list(winusb["hints"])
         summary = {
             "command": "diagnose",
             "ok": bool(result.get("ready")),

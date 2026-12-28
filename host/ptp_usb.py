@@ -1,4 +1,4 @@
-"""Linux USB/PTP transport using PyUSB + libusb, without driver detachment/reset.
+"""Linux/macOS USB/PTP transport using PyUSB + libusb, without driver detachment/reset.
 
 PyUSB API: https://github.com/pyusb/pyusb/blob/master/docs/tutorial.rst
 Wire framing follows the original C1.10 PTP container parser (12-byte header).
@@ -53,18 +53,33 @@ class UsbPtp:
             raise RuntimeError(f'expected exactly one Nikon USB device (found {len(matches)}; pass --serial or --device-index; serials={avail!r})')
         return matches[0]
 
-    def __enter__(self):
+    def _find_device(self):
         import usb.core
+        return self._select_device(list(usb.core.find(find_all=True,idVendor=0x04b0)))
+
+    @staticmethod
+    def _ptp_interface(device):
+        config=device.get_active_configuration()
+        interfaces=[i for i in config if (i.bInterfaceClass,i.bInterfaceSubClass,i.bInterfaceProtocol)==(6,1,1)
+                    and i.bAlternateSetting==0]
+        if len(interfaces)!=1:raise RuntimeError('expected one active Still Image/PTP interface')
+        return interfaces[0]
+
+    def diagnose(self):
+        """Check the active configuration without claiming USB or opening PTP."""
+        import usb.util
+        device=self._find_device()
+        try:
+            return self._ptp_interface(device).bInterfaceNumber
+        finally:
+            usb.util.dispose_resources(device)
+
+    def __enter__(self):
         import usb.util
         self.util=usb.util
-        matches=list(usb.core.find(find_all=True,idVendor=0x04b0))
-        self.device=self._select_device(matches)
+        self.device=self._find_device()
         try:
-            config=self.device.get_active_configuration()
-            interfaces=[i for i in config if (i.bInterfaceClass,i.bInterfaceSubClass,i.bInterfaceProtocol)==(6,1,1)
-                        and i.bAlternateSetting==0]
-            if len(interfaces)!=1:raise RuntimeError('expected one active Still Image/PTP interface')
-            interface=interfaces[0]
+            interface=self._ptp_interface(self.device)
             try:kernel_active=self.device.is_kernel_driver_active(interface.bInterfaceNumber)
             except NotImplementedError:kernel_active=False
             if kernel_active:

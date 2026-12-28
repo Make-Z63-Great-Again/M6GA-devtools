@@ -481,6 +481,35 @@ class DebugStreamTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 2)
             self.assertEqual(existing.read_text(encoding="utf-8"), "keep\n")
 
+    def test_pyusb_diagnostics_only_read_interface_and_hide_serials(self):
+        from ptp_usb import UsbPtp
+        usb = types.ModuleType("usb")
+        usb.util = mock.Mock()
+        camera = mock.Mock()
+        interface = types.SimpleNamespace(bInterfaceClass=6, bInterfaceSubClass=1,
+                                          bInterfaceProtocol=1, bAlternateSetting=0,
+                                          bInterfaceNumber=2)
+        camera.get_active_configuration.return_value = [interface]
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.dict(sys.modules, {"usb": usb, "usb.util": usb.util}), \
+                mock.patch.object(UsbPtp, "_find_device", return_value=camera) as find:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(cli.main(["diagnose", "--json"]), 0)
+            result = json.loads(output.getvalue())["result"]
+            self.assertEqual((result["selected_backend"], result["interface"]), ("pyusb", 2))
+            usb.util.dispose_resources.assert_called_once_with(camera)
+            usb.util.claim_interface.assert_not_called()
+            self.assertEqual(cli.run_doctor()["backends"]["selected_backend"], "pyusb")
+            find.side_effect = RuntimeError("serials=private")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(cli.main(["diagnose", "--json"]), 2)
+            self.assertNotIn("private", output.getvalue())
+        self.assertIn("module counts", cli._connection_hint(cli.DebugBridgeError(3, cli.MODULES)))
+        self.assertIn("FXP2", cli._connection_hint(cli.PtpError(0x2005)))
+
+    @mock.patch.object(sys, "platform", "win32")
     def test_cli_pipeline_report_diagnose_and_forbidden_json(self):
         self.server.failing_modules = set()
         with tempfile.TemporaryDirectory(prefix="z63-pipeline-") as temporary:
