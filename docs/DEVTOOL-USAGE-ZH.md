@@ -2,7 +2,7 @@
 
 本工具通过 USB/PTP（Windows 支持 WPD 与 WinUSB 双通道自动回退，Linux/macOS 支持 PyUSB/libusb）连接 Nikon Z6III（C 2.01），用于只读诊断、菜单自动调试及 `A:\FENESTRA\` 白名单范围内的受控文件操作。**不支持也不暴露 Flash/NOR/NAND/NVM 写入或刷固件命令。**
 
-## 本地 AI 调试 R11.2
+## 本地 AI 调试 R11.3
 
 先读取卡的离线副本。这个命令只分析指定目录中的启动记录、配置和录像日志，不连接相机。
 
@@ -11,6 +11,18 @@ m6ga-devtools ai-debug --snapshot ./card-snapshot/FENESTRA
 ```
 
 得到本次 USB 连接授权后，可按下文连接并执行 `m6ga-devtools ai-debug --usb --samples 2`。可采样 1 至 4 次。两种来源互斥。结果中的 `source` 区分离线与 USB。插件没有提供实时结果时，`last_boot_only` 仅表示上次启动记录。码率日志中的目标值不能当作视频平均码率。菜单状态正常也不能证明取景画面正在刷新。
+
+### USB 连不通时
+
+先看 `error`。macOS 与 Linux 还能在已知传输阶段报告 `error_stage` 和 `usb_direction`。`out` 表示电脑发往相机，`in` 表示等待相机回复。只读查询也会发送请求。此处的方向不表示读写了卡或机身存储。
+
+| 结果 | 含义和下一步 |
+| --- | --- |
+| `no_usb_device` | 系统没有枚举到目标。先检查连接和机身 USB 模式。 |
+| `ptp_session_already_open` | 相机报告已有会话。让正在操作相机的应用完成工作并正常退出。工具不会接管或关闭其他会话。 |
+| `ptp_device_busy` | 设备忙。先确认录制、写卡和导入均已结束。 |
+| `timeout` | 本次收发超时。在 `get_device_info` 或 `open_session` 超时时尚未进入调试桥。传输结果不确定时停止操作，不重发控制命令。 |
+| `ptp_operation_unsupported` | 机身拒绝这项协议操作。若发生在 `hello`，请核对当前启动包和 FXP2 端点。 |
 
 ### 本机 MCP 服务
 

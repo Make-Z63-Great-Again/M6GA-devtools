@@ -147,9 +147,11 @@ class UsbPtp:
     def _exchange(self,opcode,params,payload,maximum,tid):
         if self.device is None or self.tainted:raise RuntimeError('USB transport closed or uncertain')
         deadline=time.monotonic()+self.timeout_ms/1000
+        direction='out'
         try:
             self._send(1,opcode,tid,struct.pack('<'+'I'*len(params),*params),deadline)
             if payload is not None:self._send(2,opcode,tid,bytes(payload),deadline)
+            direction='in'
             kind,code,data=self._container(tid,maximum,deadline)
             if kind==2:
                 if payload is not None or not maximum or code!=opcode:raise ValueError('unexpected PTP data phase')
@@ -160,8 +162,12 @@ class UsbPtp:
             if code!=0x2001:raise PtpError(code)
             if maximum and data is None:raise ValueError('PTP successful read missing data')
             return data if data is not None else b''
-        except PtpError:
-            raise # Complete, matching error response leaves framing synchronized.
+        except (PtpError,OSError) as exc:
+            # Only a complete PTP error response leaves framing synchronized.
+            if not isinstance(exc,PtpError):self.tainted=True
+            exc.ptp_opcode=opcode
+            exc.usb_direction=direction
+            raise
         except BaseException:
             self.tainted=True;raise
 

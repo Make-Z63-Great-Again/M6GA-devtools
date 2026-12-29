@@ -25,7 +25,7 @@ PAGES = {**{name: row[0] for name, row in api.MENU_PAGES.items()},
 DIRECT = frozenset(api.MENU_PAGES) | {"debug"}
 PAGE_NAMES = {code: name for name, code in PAGES.items()}
 INFO_FILES = ("BOOT.BIN", "BOOTPKG.BIN", *diag.FILES, "DIAG.TXT")
-DEBUG_VERSION = "R11.2"
+DEBUG_VERSION = "R11.3"
 
 
 class InspectBridge(diag.DiagnosticBridge):
@@ -377,10 +377,8 @@ def execute(session, operation, **opts):
         report["error"] = str(exc)
     except api.DebugBridgeError as exc:
         report["error"] = "bridge_" + api.STATUS_NAMES.get(exc.status, "error")
-    except TimeoutError:
-        report["error"] = "timeout"
-    except (OSError, RuntimeError):
-        report["error"] = "connection_unavailable_or_interrupted"
+    except (OSError, RuntimeError) as exc:
+        report["error"] = diag.connection_error(exc, "connection_unavailable_or_interrupted", report)
     except Exception:
         report["error"] = "invalid_or_incomplete_reply"
     if not report["ok"]:

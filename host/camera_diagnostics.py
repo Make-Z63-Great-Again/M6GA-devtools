@@ -1,10 +1,13 @@
 """Bounded Z6III diagnostics. No raw log lines or user-selected USB operations."""
+import errno
 import re
 import struct
 import time
 import zlib
 from pathlib import Path
 
+from ptp_client import PtpError
+from ptp_contract import NoUsbDevice
 from z63_debug_cli import (
     DebugBridgeClient, DebugBridgeError, FS_CHUNK, FS_READ_CHUNK, LOGS,
     PLUGIN_RESULTS, STATUS, STATUS_NAMES, UI_STATE,
@@ -17,6 +20,26 @@ LEVELS = (100, 60, 45, 30, 20)
 GRADES = ("HQ", "422", "LT", "Proxy")
 BRIDGE_BIT = 41
 MAX_SAMPLES = 4
+
+
+def connection_error(exc, fallback, report):
+    """Report known USB failures without copying exception text or probing again."""
+    if isinstance(exc, (PtpError, OSError)):
+        stage = {0x1001: "get_device_info", 0x1002: "open_session", 0x1003: "close_session",
+                 0x95e0: "hello", 0x95e1: "submit", 0x95e2: "fetch", 0x95e3: "control"
+                 }.get(getattr(exc, "ptp_opcode", None))
+        direction = getattr(exc, "usb_direction", None)
+        if stage and direction in ("in", "out"):
+            report.update(error_stage=stage, usb_direction=direction)
+    if isinstance(exc, PtpError):
+        return {0x201e: "ptp_session_already_open", 0x2019: "ptp_device_busy",
+                0x2005: "ptp_operation_unsupported"}.get(exc.code, fallback)
+    if isinstance(exc, NoUsbDevice):
+        return "no_usb_device"
+    # PyUSB raises an OSError subclass, not the built-in TimeoutError.
+    if isinstance(exc, TimeoutError) or (isinstance(exc, OSError) and exc.errno == errno.ETIMEDOUT):
+        return "timeout"
+    return fallback
 
 
 class DiagnosticBridge(DebugBridgeClient):
@@ -276,9 +299,7 @@ def live(session, args, samples=1):
         error = "bridge_" + STATUS_NAMES.get(exc.status, "error")
     except Exception as exc:
         # Do not echo local paths, camera identity, USB traffic or exception text.
-        error = "session_interrupted" if out["samples"] else "connection_unavailable"
-        if isinstance(exc, TimeoutError):
-            error = "timeout"
+        error = connection_error(exc, "session_interrupted" if out["samples"] else "connection_unavailable", out)
     if error:
         out["error"] = error
     else:

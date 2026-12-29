@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 import camera_diagnostics as diag
 import fenestra_devtools as dev
 from z63_debug_cli import DebugBridgeError
+from ptp_client import PtpError
+from ptp_contract import NoUsbDevice
 
 
 def sample_records():
@@ -81,6 +83,57 @@ class Fixture:
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_mac_usb_phase_is_recorded_without_changing_transaction_recovery(self):
+        from unittest.mock import Mock
+        from ptp_usb import UsbPtp, HEADER
+        for opcode, stage, direction in ((0x1001, "get_device_info", "out"),
+                                         (0x1002, "open_session", "in"),
+                                         (0x95e0, "hello", "in")):
+            t = UsbPtp()
+            t.device, t.ep_in, t.ep_out = Mock(), 0x81, 0x02
+            t.device.write.side_effect = lambda ep, data, timeout: len(data)
+            if direction == "out":
+                t.device.write.side_effect = TimeoutError("sensitive")
+            elif opcode == 0x1002:
+                t.device.read.return_value = HEADER.pack(12, 3, 0x201e, 0)
+            else:
+                t.device.read.side_effect = TimeoutError("sensitive")
+            def opening(*args, **kwargs):
+                t._exchange(opcode, (), None, 0, 0)
+            reply = diag.live(opening, object())
+            self.assertEqual(reply["error_stage"], stage)
+            self.assertEqual(reply["usb_direction"], direction)
+            self.assertEqual(reply["error"], "ptp_session_already_open" if opcode == 0x1002 else "timeout")
+            self.assertNotIn("sensitive", json.dumps(reply))
+            self.assertIs(t.tainted, opcode != 0x1002)
+            t.device.write.assert_called_once()
+
+    def test_connection_errors_are_typed_redacted_and_never_replayed(self):
+        import errno
+        import camera_debug as debug
+        class UsbTimeout(OSError):
+            pass
+        for problem, label in (
+            (PtpError(0x201e), "ptp_session_already_open"),
+            (PtpError(0x2019), "ptp_device_busy"),
+            (PtpError(0x2005), "ptp_operation_unsupported"),
+            (NoUsbDevice("sensitive"), "no_usb_device"),
+            (UsbTimeout(errno.ETIMEDOUT, "sensitive"), "timeout"),
+        ):
+            for entry in (lambda session: diag.live(session, object(), samples=2),
+                          lambda session: debug.execute(session, "inspect", detail="permissions")):
+                with self.subTest(error=label), patch.object(dev, "open_session", side_effect=problem) as session:
+                    out = entry(session)
+                    session.assert_called_once()
+                    self.assertFalse(out["ok"])
+                    self.assertEqual(out["error"], label)
+                    self.assertNotIn("sensitive", json.dumps(out))
+        for exc in (PtpError(0x2020), RuntimeError("sensitive 0x201e")):
+            with patch.object(dev, "open_session", side_effect=exc) as session:
+                out = diag.live(session, object())
+                self.assertEqual(out["error"], "connection_unavailable")
+                self.assertNotIn("sensitive", json.dumps(out))
+
     def test_archive_no_session_and_no_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(dev, "open_session") as op:
             root = Path(tmp)
