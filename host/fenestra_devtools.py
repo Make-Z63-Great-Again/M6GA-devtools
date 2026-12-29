@@ -55,7 +55,7 @@ def _read_json(path):
 
 
 @contextmanager
-def open_session(args, *, require_bridge=True):
+def open_session(args, *, require_bridge=True, bridge_factory=None):
     stack = ExitStack()
     timeout = 10.0 if args.timeout is None else args.timeout
     timeout_ms = int(timeout * 1000)
@@ -95,7 +95,7 @@ def open_session(args, *, require_bridge=True):
         hello = client.hello()
         bridge = None
         if client.capabilities & (1 << (BRIDGE_OPERATION - 1)):
-            bridge = DebugBridgeClient(client)
+            bridge = (bridge_factory or DebugBridgeClient)(client)
         elif require_bridge:
             raise RuntimeError(
                 "endpoint does not advertise FDBG card operations (op 10); "
@@ -459,6 +459,19 @@ def _diagnose_data(bridge):
         audit = {"available": False, "error": str(exc)}
     return {"status": status, "diag": diag, "logs": logs,
             "modules": modules, "audit": audit}
+
+
+def command_ai_debug(args):
+    from camera_diagnostics import live, snapshot
+    if args.snapshot is not None:
+        if args.samples != 1 or args.usbip:
+            raise ValueError("snapshot mode accepts neither a live endpoint nor repeated samples")
+        result = snapshot(args.snapshot)
+    else:
+        if args.detach_kernel_driver:
+            raise ValueError("ai-debug does not detach drivers")
+        result = live(open_session, args, args.samples)
+    return dict(result, command="ai-debug", command_is_read_only=True)
 
 
 def command_diagnose(args):
@@ -932,6 +945,12 @@ def build_parser():
     parser.add_argument("--debug", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    ai = sub.add_parser("ai-debug", help="bounded, read-only camera diagnostics for AI clients")
+    source = ai.add_mutually_exclusive_group(required=True)
+    source.add_argument("--snapshot", type=Path, help="offline copy of the FENESTRA directory")
+    source.add_argument("--usb", action="store_true", help="read this camera session")
+    ai.add_argument("--samples", type=int, choices=range(1, 5), default=1)
+
     read_all = sub.add_parser("read-all", help="inventory and download every card file")
     read_all.add_argument("--output", type=Path, required=True)
     read_all.add_argument("--path", help="only objects whose relative path starts with PREFIX")
@@ -1014,6 +1033,7 @@ def main(argv=None):
         "audit": command_audit,
         "doctor": command_doctor,
         "diagnose": command_diagnose,
+        "ai-debug": command_ai_debug,
         "smoke": command_smoke,
         "menu-debug": command_menu_debug,
         "menu-open": command_menu_debug,

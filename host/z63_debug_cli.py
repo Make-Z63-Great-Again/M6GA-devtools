@@ -967,13 +967,20 @@ class DebugBridgeClient:
         if not 0 <= value < 1 << 32:
             raise ValueError("config value must be uint32")
         data, _ = self._request(operation, arg0=key, arg1=value)
-        if len(data) != 16:
+        # dbgbrdg 0.3.3 reports the slot and value only. A successful read
+        # has no write permission bit and cannot acknowledge a write.
+        legacy = operation == CONFIG_GET and len(data) == 8
+        if legacy:
+            echoed, readback = struct.unpack("<2I", data)
+            flags, reserved = CONFIG_PRESENT, 0
+        elif len(data) == 16:
+            echoed, readback, flags, reserved = struct.unpack("<4I", data)
+        else:
             raise ValueError("debug config payload length differs")
-        echoed, readback, flags, reserved = struct.unpack("<4I", data)
         if echoed != key or flags & ~(CONFIG_PRESENT | CONFIG_WRITABLE) or reserved:
             raise ValueError("debug config identity/readback differs")
-        if operation == CONFIG_SET and flags != (
-                CONFIG_PRESENT | CONFIG_WRITABLE):
+        if operation == CONFIG_SET and (
+                flags != (CONFIG_PRESENT | CONFIG_WRITABLE) or readback != value):
             raise ValueError("volatile debug config write was not read back")
         return {
             "key": echoed,
@@ -981,7 +988,7 @@ class DebugBridgeClient:
             "name": f"debug.config[{echoed}]",
             "storage": "volatile_ram",
             "present": bool(flags & CONFIG_PRESENT),
-            "writable": bool(flags & CONFIG_WRITABLE),
+            "writable": None if legacy else bool(flags & CONFIG_WRITABLE),
             "volatile": True,
         }
 
