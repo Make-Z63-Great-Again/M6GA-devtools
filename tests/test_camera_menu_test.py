@@ -25,7 +25,7 @@ class MenuRound(unittest.TestCase):
                               profile + struct.pack("<I", zlib.crc32(profile)), b"23\r\n")):
             (self.base / name).write_bytes(data)
         self.files, _ = batch.reference(self.base)
-        self.page, self.row = 1628, 0
+        self.page, self.row = 690, 0
         self.actions = []
         self.closed = False
         self.gate = True
@@ -38,7 +38,7 @@ class MenuRound(unittest.TestCase):
 
     @contextmanager
     def session(self, args, *, bridge_factory):
-        self.assertIs(bridge_factory, batch.RoundBridge)
+        self.assertIn(bridge_factory, (batch.RoundBridge, batch.MenuOnceBridge))
         try:
             yield None, None, self, self.hello
         finally:
@@ -81,7 +81,7 @@ class MenuRound(unittest.TestCase):
         return result
 
     def execute(self):
-        report = self.run_round("--execute", "--start", "1628", "0")
+        report = self.run_round("--execute", "--start", "690", "0")
         self.assertTrue(self.closed)
         return report
 
@@ -96,7 +96,7 @@ class MenuRound(unittest.TestCase):
             self.execute()
         self.assertEqual(self.actions, [])
 
-    def test_round_starts_unmapped_and_only_moves_cursor_on_known_root(self):
+    def test_round_starts_on_setup_and_only_moves_cursor_on_known_root(self):
         result = self.execute()
         self.assertTrue(result["ok"] and result["root_cursor_restored"])
         self.assertFalse(result["restored_initial"])
@@ -106,6 +106,58 @@ class MenuRound(unittest.TestCase):
         self.assertEqual(sum(r["event"] == "verified" for r in rows), len(self.actions))
         self.assertEqual(sum(r["event"] == "file" for r in rows), 8)
         self.assertEqual(rows[-1]["event"], "complete")
+
+    def test_unmapped_origin_cannot_jump_or_receive_cursor_keys(self):
+        self.page = 1628
+        result = self.run_round("--execute", "--start", "1628", "0")
+        self.assertEqual(result["error"], "need_live_supported_menu")
+        self.assertFalse(self.actions)
+
+    def test_authorized_menu_once_no_transition_has_no_followup(self):
+        self.page = 1628
+        with patch.object(self, "ui_key", return_value={"injected": True}) as key:
+            self.assertEqual(self.run_round("--menu-once")["error"], "menu_ack_no_transition")
+            key.assert_called_once_with("menu")
+        self.assertFalse(self.actions)
+        self.assertEqual(sum(row["event"] == "file" for row in
+                             map(json.loads, self.path.read_text().splitlines())), 8)
+
+    def test_authorized_menu_once_reaches_setup_and_stops(self):
+        self.page = 1628
+
+        def arrive(key):
+            self.page = 690
+            self.actions.append(key)
+            return {"injected": True}
+
+        with patch.object(self, "ui_key", side_effect=arrive):
+            result = self.run_round("--menu-once")
+        self.assertEqual(result["reached"], "setup")
+        self.assertEqual(self.actions, ["menu"])
+
+    def test_menu_once_timeout_stops_after_one_request(self):
+        self.page = 1628
+        with patch.object(self, "ui_key", side_effect=TimeoutError()) as key:
+            self.assertEqual(self.run_round("--menu-once")["error"], "timeout")
+            key.assert_called_once_with("menu")
+        self.assertFalse(self.actions)
+
+    def test_menu_once_wrong_state_cannot_act(self):
+        self.assertEqual(self.run_round("--menu-once")["error"], "wrong_entry_state")
+        self.assertFalse(self.actions)
+
+    def test_entry_transport_never_allows_a_second_action_or_page_jump(self):
+        bridge = batch.MenuOnceBridge(Mock(spec=api.Client))
+        with self.assertRaises(api.DebugBridgeError):
+            bridge._request(api.UI_GOTO, arg0=batch.ROOT)
+        with self.assertRaises(api.DebugBridgeError):
+            bridge._request(api.REMOTE_KEY, arg0=api.KEY_CODES["down"])
+        with patch.object(batch.debug.InspectBridge, "_request", side_effect=TimeoutError()) as send:
+            with self.assertRaises(TimeoutError):
+                bridge._request(api.REMOTE_KEY, arg0=api.KEY_CODES["menu"])
+            with self.assertRaises(api.DebugBridgeError):
+                bridge._request(api.REMOTE_KEY, arg0=api.KEY_CODES["menu"])
+            send.assert_called_once()
 
     def test_wrong_pair_no_actions(self):
         self.files["BOOT.BIN"]["sha256"] = "0" * 64

@@ -25,7 +25,7 @@ PAGES = {**{name: row[0] for name, row in api.MENU_PAGES.items()},
 DIRECT = frozenset(api.MENU_PAGES) | {"debug"}
 PAGE_NAMES = {code: name for name, code in PAGES.items()}
 INFO_FILES = ("BOOT.BIN", "BOOTPKG.BIN", *diag.FILES, "DIAG.TXT")
-DEBUG_VERSION = "R11.5"
+DEBUG_VERSION = "R11.6"
 
 
 class InspectBridge(diag.DiagnosticBridge):
@@ -240,6 +240,7 @@ def _navigate(bridge, report, commands):
         step = {"action": action, "page": name, "row": row, "matched": False}
         report["steps"].append(step)
         if action == "goto":
+            _menu_identity(current)
             if not current.get("ui_goto_confirmed"):
                 raise Stop("goto_not_supported")
             report["unverified_action"] = action

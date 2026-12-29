@@ -27,14 +27,29 @@ class RoundBridge(debug.InspectBridge):
     operations = frozenset((api.STATUS, api.UI_STATE, api.GATE_GET,
                             api.FS_STAT, api.UI_GOTO, api.REMOTE_KEY))
     deadline_seconds = 35
+    keys = KEYS
 
     def _request(self, operation, **kwargs):
         if ((operation == api.UI_GOTO and kwargs.get("arg0") not in TARGETS)
-                or (operation == api.REMOTE_KEY and kwargs.get("arg0") not in KEYS)
+                or (operation == api.REMOTE_KEY and kwargs.get("arg0") not in self.keys)
                 or (operation == api.GATE_GET and kwargs.get("arg0") != debug.DEVELOPER_MODE)
                 or (operation == api.FS_STAT and kwargs.get("data") not in
                     {name.encode("ascii") for name in FILES})):
             raise api.DebugBridgeError(5, operation)
+        return super()._request(operation, **kwargs)
+
+
+class MenuOnceBridge(RoundBridge):
+    """This round can enqueue MENU exactly once. Never authorize UI_GOTO."""
+    operations = RoundBridge.operations - {api.UI_GOTO}
+    keys = frozenset((api.KEY_CODES['menu'],))
+    menu_sent = False
+
+    def _request(self, operation, **kwargs):
+        if operation == api.REMOTE_KEY:
+            if self.menu_sent or kwargs.get("arg0") != api.KEY_CODES["menu"]:
+                raise api.DebugBridgeError(5, operation)
+            self.menu_sent = True
         return super()._request(operation, **kwargs)
 
 
@@ -108,6 +123,7 @@ def move(bridge, state, log, *, page=None, key=None):
     require(before == state, "menu_changed_before_action")
     page_id, row = position(before)
     if page is not None:
+        debug._menu_identity(before)
         require(page in ROUTE and before.get("ui_goto_confirmed"), "goto_not_supported")
         target = debug.PAGES[page]
         if target == page_id:
@@ -146,20 +162,55 @@ def move(bridge, state, log, *, page=None, key=None):
     raise debug.Stop("transition_not_confirmed")
 
 
-def run(session, baseline, log, *, execute, start):
+def menu_once(bridge, initial, expected, dropped, log):
+    """Observe one physical-style MENU event, without guessing a destination."""
+    require(position(initial) == (1628, 0), "wrong_entry_state")
+    require(initial.get("ui_key_confirmed") and debug._developer(bridge), "menu_key_not_allowed")
+    require(read_ui(bridge) == initial, "menu_changed_before_action")
+    log("intent", action="menu", start=position(initial), max_actions=1)
+    reply = bridge.ui_key("menu")
+    log("ack", action="menu", accepted=reply.get("injected"))
+    require(reply.get("injected") is True, "action_rejected")
+    observed = None
+    for _ in range(12):
+        time.sleep(.2)
+        current = debug._ui(bridge)
+        log("observe", action="menu", **current)
+        if current == observed and position(current) != position(initial):
+            break
+        observed = current
+    # No further controls, including on timeouts or unexpected pages.
+    final, final_drops = inspect(bridge, expected, log, "after")
+    require(final_drops == dropped, "new_log_drops")
+    require(final == current, "unstable_after_menu")
+    changed = position(final) != position(initial)
+    log("entry_result", changed=changed, supported=final.get("page") in debug.PAGES,
+        final=position(final))
+    require(changed, "menu_ack_no_transition")
+    debug._menu_identity(final)
+    return dict(initial=position(initial), final=position(final), actions=["menu"],
+                reached=final["page"], limits=LIMITS)
+
+
+def run(session, baseline, log, *, execute, start, entry=False):
     expected, video = reference(baseline)
-    log("plan", version=debug.DEBUG_VERSION, execute=execute, start=start,
-        go=list(ROUTE), keys="one adjacent pair on extension root",
+    log("plan", version=debug.DEBUG_VERSION, execute=execute or entry, start=start,
+        go=list(ROUTE) if execute else [], keys="menu_once" if entry else
+        ("one adjacent pair on extension root" if execute else "none"),
         saved_reference=video, limits=LIMITS)
     args = debug.connection_args()
     args.timeout = 6
-    with session(args, bridge_factory=RoundBridge) as (_, _, bridge, hello):
+    factory = MenuOnceBridge if entry else RoundBridge
+    with session(args, bridge_factory=factory) as (_, _, bridge, hello):
         require(diag.target_matches(hello), "wrong_or_unverified_target")
         log("target", model=hello["model"], firmware=hello["firmware"])
         initial, dropped = inspect(bridge, expected, log, "before")
+        if entry:
+            return menu_once(bridge, initial, expected, dropped, log)
         if not execute:
             return {"probe_only": True, "menu": position(initial), "saved_video": video}
         require(position(initial) == start, "start_position_changed")
+        debug._menu_identity(initial)
         state = initial
         for name in ROUTE:
             state = move(bridge, state, log, page=name)
@@ -188,8 +239,10 @@ def main(argv=None, *, session=open_session):
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--probe", action="store_true", help="Read live state without controls")
     group.add_argument("--execute", action="store_true", help="Authorized idle camera only")
+    group.add_argument("--menu-once", action="store_true",
+                       help="Explicitly authorized idle USB display at 1628/0. MENU once, then read-only.")
     args = parser.parse_args(argv)
-    if not (args.execute or args.probe):
+    if not (args.execute or args.probe or args.menu_once):
         _, video = reference(args.baseline)
         print(json.dumps(dict(dry_run=True, route=ROUTE, saved_reference=video, limits=LIMITS)))
         return 0
@@ -205,7 +258,7 @@ def main(argv=None, *, session=open_session):
                 os.fsync(fp.fileno())
         try:
             result = run(session, args.baseline, log, execute=args.execute,
-                         start=tuple(args.start or ()))
+                         start=(1628, 0) if args.menu_once else tuple(args.start or ()), entry=args.menu_once)
         except Exception as exc:
             details = {"kind": type(exc).__name__}
             if isinstance(exc, debug.Stop):

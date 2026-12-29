@@ -134,6 +134,10 @@ class Controls(unittest.TestCase):
             self.assertEqual(self.call("screen")["error"], "need_live_supported_menu")
             capture.assert_not_called()
         self.assertFalse(self.call("menu", steps=["expect:other:0", "down:other:1"])["ok"])
+        with patch.object(self.d, "ui_goto") as jump:
+            self.assertEqual(self.call("menu", steps=["goto:fenestra:0"])["error"],
+                             "need_live_supported_menu")
+            jump.assert_not_called()
         self.assertFalse(self.d.keys)
         self.d.page = 0x7019
         menu = self.call("inspect", detail="permissions")["menu"]
@@ -253,6 +257,8 @@ class Controls(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(self.d.keys, ["right", "back", "menu"])
         self.assertIn("limit", result)
+        self.assertEqual(self.call("menu", steps=["goto:video:0"])["error"], "need_live_supported_menu")
+        self.d.page = debug.PAGES["setup"]
         self.assertTrue(self.call("menu", steps=["goto:video:0"])["ok"])
 
     def test_stop_at_first_mismatch_or_timeout(self):
