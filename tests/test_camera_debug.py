@@ -266,6 +266,18 @@ class Controls(unittest.TestCase):
         self.assertEqual(self.d.data, old)
         self.assertTrue(self.call("test", action="selftest")["ok"])
 
+    def test_mcp_screenshot_needs_explicit_idle_confirmation_before_usb(self):
+        usb = Mock(return_value={"ok": True})
+        for flag in (None, False, 1, "true"):
+            with self.subTest(flag=flag):
+                result = camera_mcp.request_menu_screen(usb, flag)
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["usb_opened"])
+                self.assertEqual(result["error"], "idle_menu_confirmation_required")
+        usb.assert_not_called()
+        self.assertTrue(camera_mcp.request_menu_screen(usb, True)["ok"])
+        usb.assert_called_once_with("screen")
+
     @unittest.skipUnless(find_spec("PIL"), "optional Pillow")
     def test_screen_is_stable_or_discarded(self):
         report = self.call("screen")

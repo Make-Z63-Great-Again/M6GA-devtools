@@ -14,6 +14,14 @@ from fenestra_devtools import open_session
 SUITES = ("startup", "raw", "h265", "prores", "gyro", "bridge")
 
 
+def request_menu_screen(usb, idle_menu_confirmed):
+    """An active capture allocates camera RAM even though the pixels are read-only."""
+    if idle_menu_confirmed is not True:
+        return {"ok": False, "usb_opened": False,
+                "error": "idle_menu_confirmation_required"}
+    return usb("screen")
+
+
 def offline_lab(runner, suite):
     """Invoke one locally configured executable, with no model-supplied path or command."""
     failure = {"source": "lab", "suite": suite, "ok": False}
@@ -121,12 +129,17 @@ def create_server(archive=None, runner=None, clips=None):
         """
         return usb("trace", count=count, interval_ms=interval_ms)
 
-    @server.tool(annotations=read, structured_output=False)
-    def m6ga_screen():
-        """Request a PNG of the current supported menu via USB. Requires developer mode
-        and permission to inspect the screen. Reject mismatches. No card image is read.
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                            idempotentHint=False, openWorldHint=False),
+                 structured_output=False)
+    def m6ga_screen(idle_menu_confirmed: StrictBool = False):
+        """One rear menu PNG via USB. Requires developer mode and explicit permission.
+        Set idle_menu_confirmed only after the operator confirms the camera is idle
+        on a stable menu for this capture. Do not use during recording, mode changes
+        or live-view troubleshooting. R11 can allocate over 2 MiB of camera RAM.
+        Never infer idle from menu visibility. This cannot verify live view.
         """
-        result = usb("screen")
+        result = request_menu_screen(usb, idle_menu_confirmed)
         data = result.pop("png", None)
         if data is None:
             return result

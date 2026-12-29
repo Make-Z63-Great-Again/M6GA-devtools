@@ -25,7 +25,7 @@ PAGES = {**{name: row[0] for name, row in api.MENU_PAGES.items()},
 DIRECT = frozenset(api.MENU_PAGES) | {"debug"}
 PAGE_NAMES = {code: name for name, code in PAGES.items()}
 INFO_FILES = ("BOOT.BIN", "BOOTPKG.BIN", *diag.FILES, "DIAG.TXT")
-DEBUG_VERSION = "R11.1"
+DEBUG_VERSION = "R11.2"
 
 
 class InspectBridge(diag.DiagnosticBridge):
