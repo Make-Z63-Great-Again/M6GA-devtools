@@ -274,8 +274,11 @@ PTP 只读操作。它要求 `protocol=2`，所有写卡命令先过 `_require_w
 | `put` / `deploy` | **写卡** | `FS_WRITE_BEGIN/CHUNK/COMMIT`，失败自动 `FS_ROLLBACK` |
 | `delete` / `rollback` / `conclude` | **写卡** | `FS_DELETE` / `FS_ROLLBACK` |
 
-`put` 与 `deploy` 可写整个 `A:\FENESTRA\` 子树（`BOOT.BIN`、`PORTS/`、
-`FONTS/`、`LUTS/`、`*.wlm`、`GATE.CFG` 等），但仍严格限制在该子树内：
+写卡范围由机身 Port 与桥共同限制。C2.01 的 0.3.3 和 0.3.4 桥支持在已授权的
+`FENESTRA` 目录更新 `BOOTPKG.BIN` 和 `BOOT.BIN`。按此顺序更新时，先将两份原件
+完整读到电脑核验，逐份检查写入结果，最后另起只读会话做逐字节比对。保留卡上的用户配置。
+`GATE.CFG`、`GATE.NEW` 和 `S_236BBD.*` 受保护。两个文件分开提交，更新期间请勿断电。
+
 路径总长受 FDBG v2 名称字段 `<48` 限制，最多 8 段、每段 1..31 字符，拒绝
 穿越、绝对路径、盘符/冒号、控制/非 ASCII、DOS 保留名以及 `BACKUP/`
 和 `AUDIT.LOG` 写入。`FS_WRITE_BEGIN` 必须携带 SHA-256 描述符，按 512 B
@@ -358,7 +361,9 @@ python -B tools\verify_c201_ptp_preimages.py <AUTHORIZED_INPUT> --quiet
   仍在运行则取消并等待终态；端点不支持 job control 时保留 `pending` 并报错要求重连 USB。
 - 配套插件 0.3.3 使用短文件名 `dbgbrdg.wlm`，默认关闭，仅允许查询状态。需同时使用含 `FS_INSTALL` 和模块查询扩展的 Port。旧版 0.3.2 仅返回模块总数时，宿主报告不支持明细。版本号和宿主命令列表无法证明设备支持所有扩展。
 - `MODULES` 和 `PLUGIN_RESULTS` 每页至多 8 项。启动结果取自当前阶段和锁存的错误，未采集的耗时、资源和 UI 计数以 `UINT32_MAX` 表示，宿主显示 `null`。`REMOTE_TEST` 全量模式按 `arg1` 游标每页至多 24 项，宿主核对每项和本页统计。`pipeline` 默认验证 `af_overlay`，只切换已有绑定的内存开关并恢复原状态。其他模块拒绝切换。触控注入缺少已验证入口时保持关闭。
-- 上传必须带 SHA-256。覆盖或删除会先校验原件，保存 `BACKUP/XXXXXXXX.TXT` 中的目标名和摘要，再把原件移至同序号的 `.BAK`。回滚消费最新同名备份，有当前版本时先备份。旧版无摘要的备份可以列出，不能据此回滚。第二次改名失败时尝试恢复原件，双重失败报 `rollback_failed`。多次改名无法保证断电原子性。部署恢复前核对当前文件的大小和 SHA-256，拒绝删除或替换已经变化的文件。
+- 上传必须带 SHA-256。不同桥版本的卡上备份行为有差异。0.3.3 可直接替换目标，`put` 对覆盖操作返回 `backup_created: null`，表示未核实设备端备份。请保留独立的电脑端回退副本。使用 Python 接口 `card_write(..., stop_on_error=True)` 时，发生传输异常或提交摘要不一致后不自动中止或回滚。先只读核对已提交文件，切勿重发结果不明的操作。老桥返回空中止回执时，`active` 与 `cleaned` 均为未知。
+- 普通卡每次启动默认关闭开发者模式。专用测试包可在机身完成正常启动后恢复本地选择。机身菜单关闭时，后续重启仍保持关闭。USB 端无权替机主打开该开关。
+
 - `diag-read` 默认只读。显式 `--dump` 在写入门控通过后生成当次 `DIAG.TXT`，完整读回核对长度和 CRC32。带备份清标记遇到已有备份或改名失败时拒绝操作。
 - `v0.4.0-alpha.3` 的 `GATE.CFG` 为 24 B `FXGT4`（`<8sIII`），且支持 `B:` 或 `A:`
   活动启动盘；`tools/check_gate_cfg.py --source v0.4` 与 `tools/boot-diag-decode.py`

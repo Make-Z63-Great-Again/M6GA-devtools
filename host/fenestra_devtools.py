@@ -353,7 +353,8 @@ def command_put(args):
             "after": after,
             "sha256": expected,
             "atomic_replace": True,
-            "backup_created": bool(before["exists"]),
+            # The WLM can replace a file without creating a backup.
+            "backup_created": None if before["exists"] else False,
         }
 
 

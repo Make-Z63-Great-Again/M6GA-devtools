@@ -513,6 +513,44 @@ class DevtoolFastIoCompatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "FXP2 response identity/length differs"):
             self.bridge.status()
 
+    def test_stop_on_error_never_changes_card_after_ambiguous_commit(self):
+        self.server.corrupt_commit_sha = True
+        self.server.files['BOOT.BIN'] = b'previous'
+        with self.assertRaisesRegex(ValueError, "commit readback"):
+            self.bridge.card_write('BOOT.BIN', b'candidate', stop_on_error=True)
+        self.assertFalse(self.server.rollbacks)
+        self.assertFalse(self.server.aborted_sessions)
+        self.assertEqual(self.server.files['BOOT.BIN'], b'candidate')
+
+    def test_stop_on_error_never_submits_abort_after_disconnect(self):
+        self.server.drop_commit = True
+        with self.assertRaisesRegex(RuntimeError, "USB disconnected"):
+            self.bridge.card_write('BOOTPKG.BIN', b'candidate', stop_on_error=True)
+        self.assertIsNotNone(self.client.pending)
+        self.assertFalse(self.server.aborted_sessions)
+        self.assertFalse(self.server.rollbacks)
+
+    def test_stop_on_error_propagates_busy_without_new_mutation(self):
+        self.server.fail_write_chunk_status = 2
+        with self.assertRaises(cli.DebugBridgeError) as e:
+            self.bridge.card_write('BOOT.BIN', b'candidate' * 128, stop_on_error=True)
+        self.assertEqual(e.exception.status, 2)
+        self.assertFalse(self.server.aborted_sessions)
+        self.assertFalse(self.server.rollbacks)
+
+    def test_stop_on_error_still_verifies_large_file(self):
+        data = bytes(range(256)) * 4097
+        result = self.bridge.card_write('BOOT.BIN', data, stop_on_error=True)
+        self.assertEqual(result['size'], len(data))
+        self.assertEqual(result['sha256'], hashlib.sha256(data).hexdigest())
+        self.assertEqual(self.server.files['BOOT.BIN'], data)
+
+    def test_empty_abort_success_does_not_claim_cleanup(self):
+        with mock.patch.object(self.bridge, '_request', return_value=(b'', 0)) as request:
+            reply = self.bridge.card_abort(39)
+        request.assert_called_once_with(cli.FS_WRITE_ABORT, arg0=39)
+        self.assertEqual(reply, {'session_id': 39, 'active': None, 'cleaned': None})
+
     def test_disconnect_mid_transfer_aborts_write_and_leaves_no_partial_file(self):
         payload = bytes(range(256)) * 8
         # Protocol-level failure mid-write clears FXP2 pending and sends FS_WRITE_ABORT.

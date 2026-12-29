@@ -763,6 +763,23 @@ class DevtoolsCliTests(unittest.TestCase):
             self.assertIn(0x101B, [c[0] for c in transport.calls])
             self.assertEqual((output / "FENESTRA/DIAG.TXT").read_bytes(), b"diag")
 
+    def test_overwrite_does_not_claim_an_unverified_device_backup(self):
+        bridge = FakeBridge()
+        bridge.write_enabled = True
+        session = FakeSession(bridge)
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "new.wlm"
+            source.write_bytes(b"first")
+            with unittest.mock.patch.object(devtools, "open_session", session.open):
+                for backup, content in ((False, b"first"), (None, b"second")):
+                    source.write_bytes(content)
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        code = devtools.main(["put", "--name", "new.wlm", "--file", str(source)])
+                    self.assertEqual(code, 0, out.getvalue())
+                    self.assertIs(json.loads(out.getvalue())["backup_created"], backup)
+                    self.assertEqual(bridge.files["new.wlm"], content)
+
     def test_put_delete_rollback_audit_and_permission_default_off(self):
         bridge = FakeBridge()
         session = FakeSession(bridge)

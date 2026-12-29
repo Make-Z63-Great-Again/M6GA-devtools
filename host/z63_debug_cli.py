@@ -1300,12 +1300,23 @@ class DebugBridgeClient:
 
     def card_abort(self, session_id):
         data, _ = self._request(FS_WRITE_ABORT, arg0=session_id)
+        if not data:
+            # The portable bridge acknowledges the operation without cleanup facts.
+            return {"session_id": session_id, "active": None, "cleaned": None}
         if len(data) != 16:
             raise ValueError("debug fs abort reply length differs")
         sid, max_chunk, active, cleaned = struct.unpack("<4I", data)
         return {"session_id": sid, "active": bool(active), "cleaned": bool(cleaned)}
 
-    def card_write(self, name, payload, *, check_mode=FS_CHECK_CRC32 | FS_CHECK_SHA256):
+    def card_write(self, name, payload, *, check_mode=FS_CHECK_CRC32 | FS_CHECK_SHA256,
+                   stop_on_error=False):
+        """With stop_on_error, leave ambiguous state for a read-only reconciliation.
+
+        A lost reply can follow a successful rename. Do not issue an abort or
+        rollback for such a transfer. No path or integrity check is relaxed.
+        """
+        if type(stop_on_error) is not bool:
+            raise TypeError("stop_on_error must be a boolean")
         raw_name = validate_card_name(name)
         if check_mode not in (FS_CHECK_SHA256, FS_CHECK_CRC32 | FS_CHECK_SHA256):
             raise ValueError("card upload requires SHA-256")
@@ -1335,6 +1346,8 @@ class DebugBridgeClient:
                 offset += len(chunk)
             commit, _ = self._request(FS_WRITE_COMMIT, arg0=sid)
         except Exception:
+            if stop_on_error:
+                raise
             try:
                 self.card_abort(sid)
             except Exception:
@@ -1344,6 +1357,8 @@ class DebugBridgeClient:
             raise ValueError("debug fs commit reply length differs")
         size, exists, flags, crc, reserved = struct.unpack_from("<QIIII", commit)
         if reserved or not exists or size != len(payload) or crc != expected_crc or commit[24:56] != expected_sha:
+            if stop_on_error:
+                raise ValueError("debug fs commit readback verification failed; verify card before further writes")
             try:
                 self.card_rollback(name)
             except Exception:
