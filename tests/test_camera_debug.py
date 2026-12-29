@@ -124,6 +124,22 @@ class Controls(unittest.TestCase):
         self.assertEqual(len(report["samples"]), 6)
         self.assertEqual(report["menu_transitions"], 0)
 
+    def test_unmapped_page_is_not_the_other_features_menu(self):
+        self.d.page, self.d.row = 1628, 0
+        menu = self.call("inspect", detail="permissions")["menu"]
+        self.assertEqual((menu["page"], menu["page_id"]), ("unmapped", 1628))
+        with self.assertRaises(debug.Stop):
+            debug._menu_identity(menu)
+        with patch.object(self.d, "screenshot") as capture:
+            self.assertEqual(self.call("screen")["error"], "need_live_supported_menu")
+            capture.assert_not_called()
+        self.assertFalse(self.call("menu", steps=["expect:other:0", "down:other:1"])["ok"])
+        self.assertFalse(self.d.keys)
+        self.d.page = 0x7019
+        menu = self.call("inspect", detail="permissions")["menu"]
+        self.assertEqual(menu["page"], "other")
+        self.assertEqual(debug._menu_identity(menu), (0x7019, 0))
+
     def test_legacy_config_read_does_not_grant_writes(self):
         bridge = debug.ControlBridge(Client(None))
         reply = struct.pack("<II", 3, 71)

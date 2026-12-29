@@ -174,7 +174,10 @@ class DiagnosticsTests(unittest.TestCase):
             out = diag.live(m.session, None, 2)
         self.assertTrue(out["ok"] and out["read_only"] and m.closed)
         self.assertEqual(m.requests, ["status", "ui_state"] * 2 + ["logs", "results", *diag.FILES])
-        self.assertEqual(out["samples"][-1]["menu"]["selected_row"], 10)
+        menu = out["samples"][-1]["menu"]
+        self.assertEqual(menu["selected_row"], 10)
+        self.assertEqual(menu["setup_rows"], 46)
+        self.assertNotIn("rows", menu)
         self.assertNotIn("sensitive", json.dumps(out))
         self.assertEqual(out["report"]["takes"][0]["h265"], 45)
 

@@ -245,7 +245,10 @@ def _sample(bridge, status, skipped):
         if ui:
             current["menu"] = _number_fields(ui, ("menu_installed", "live_page", "master_on", "preimage_ok"))
             if ui.get("live_page") is True:
-                current["menu"].update(_number_fields(ui, ("page_id", "selected_row", "rows")))
+                current["menu"].update(_number_fields(ui, ("page_id", "selected_row")))
+                # UI_STATE + 8 is s->setup.count, even on a different page.
+                if type(ui.get("rows")) is int:
+                    current["menu"]["setup_rows"] = ui["rows"]
     return current
 
 

@@ -25,7 +25,7 @@ PAGES = {**{name: row[0] for name, row in api.MENU_PAGES.items()},
 DIRECT = frozenset(api.MENU_PAGES) | {"debug"}
 PAGE_NAMES = {code: name for name, code in PAGES.items()}
 INFO_FILES = ("BOOT.BIN", "BOOTPKG.BIN", *diag.FILES, "DIAG.TXT")
-DEBUG_VERSION = "R11.4"
+DEBUG_VERSION = "R11.5"
 
 
 class InspectBridge(diag.DiagnosticBridge):
@@ -103,7 +103,11 @@ def _ui(bridge):
                                         "ui_goto_confirmed", "ui_tap_confirmed"))
     if value.get("live_page") is True:
         state.update(diag._number_fields(value, ("page_id", "selected_row")))
-        state["page"] = PAGE_NAMES.get(state.get("page_id"), "other")
+        # 0x7019 is the real Other Features page. Unknown stock IDs must never
+        # inherit its identity or become valid sources for menu key actions.
+        state["page"] = PAGE_NAMES.get(state.get("page_id"), "unmapped")
+        if type(value.get("rows")) is int:
+            state["setup_rows"] = value["rows"]
     mask = value.get("armed_mask", "")
     if re.fullmatch("0x[0-9a-fA-F]{1,16}", mask):
         state["r10_active_bits"] = [k for k, bit in PROFILE_BITS.items() if int(mask, 16) & (1 << bit)]
@@ -121,7 +125,8 @@ def _require_developer(bridge):
 
 
 def _menu_identity(ui):
-    if not ui.get("live_page") or ui.get("page") not in PAGES:
+    if (not ui.get("live_page") or ui.get("page") not in PAGES or
+            PAGES[ui["page"]] != ui.get("page_id") or type(ui.get("selected_row")) is not int):
         raise Stop("need_live_supported_menu")
     return ui["page_id"], ui["selected_row"]
 

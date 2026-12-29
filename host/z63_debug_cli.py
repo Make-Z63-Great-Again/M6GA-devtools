@@ -1428,6 +1428,7 @@ class DebugBridgeClient:
             "page_id": page_id,
             "page_hex": f"0x{page_id:x}",
             "selected_row": selected_row,
+            # Compatibility field from UI_STATE. This is the setup count only.
             "rows": rows,
             "master_on": bool(master_on),
             "armed_mask": f"0x{high << 32 | armed_mask:08x}",
