@@ -516,6 +516,12 @@ class MenuDebugTests(unittest.TestCase):
                     self.assertEqual(devtools.main(["menu-open", target, "--execute"]), 1)
             connect.assert_not_called()
 
+    def test_usb_indicator_page_blocks_menu_open_and_automatic_goto(self):
+        for command, steps in (("menu-open", "video"), ("menu-debug", "goto:video")):
+            rc, _ = self.run_menu(steps, self.state(1628), command=command)
+            self.assertEqual(rc, 1)
+            self.assertEqual([c[0] for c in self.calls], [cli.STATUS, cli.UI_STATE])
+
     def test_open_uses_one_native_goto_without_key_or_tap_capability(self):
         page = 0x7011
         # The WLM toggle is off, Port developer mode is on.

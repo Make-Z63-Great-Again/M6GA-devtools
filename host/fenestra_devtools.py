@@ -19,7 +19,7 @@ from z63_debug_cli import (
     BRIDGE_OPERATION, DebugBridgeClient, DebugBridgeError,
     _connection_hint,
     FS_CHUNK, FS_MAX_FILE_BYTES, FS_MAX_TOTAL_BYTES,
-    MENU_PAGES, parse_ui_page, validate_card_name, validate_card_read_path,
+    MENU_PAGES, OBSERVED_USB_PAGE, parse_ui_page, validate_card_name, validate_card_read_path,
 )
 from fenestra_card_ptp import (
     CardPtpError, DEFAULT_CHUNK, MAX_STANDARD_OBJECT, StandardCardReader,
@@ -652,6 +652,8 @@ def command_menu_debug(args):
         if actions & {"up", "down"}:
             required.append("ui_key_confirmed")
         state = report["initial"] = _menu_snapshot(bridge, required)
+        if state["page_id"] == OBSERVED_USB_PAGE and (actions - {"expect"} or usb_screen):
+            raise RuntimeError("USB display is not an interactive menu. No UI input sent.")
         already_there = direct and state["page_id"] == plan[0]["page_id"]
         if (direct and not already_there) or usb_screen:
             # The WLM's enabled flag is separate from the Port's live developer gate.
@@ -684,6 +686,8 @@ def command_menu_debug(args):
                                                action == "goto" and state["page_id"] != page):
                     previous = screen.frame()[1]["sequence"]
                 acted = not already_there and action != "expect"
+                if acted and state["page_id"] == OBSERVED_USB_PAGE:
+                    raise RuntimeError("Menu returned to USB display. No further input sent.")
                 if screen and usb_screen and acted:
                     if (action in ("up", "down") or
                             state["page_id"] != page or

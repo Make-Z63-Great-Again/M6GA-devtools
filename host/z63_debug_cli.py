@@ -96,6 +96,9 @@ FS_CHECK_CRC32 = 1
 FS_CHECK_SHA256 = 2
 UI_NORM_MAX = 10000
 UI_ACTIONS = {"tap": 0, "press": 1, "release": 2}
+# Observed with the USB computer indicator on C2.01. This is not an
+# interactive menu or a navigation target. Do not infer its stock title.
+OBSERVED_USB_PAGE = 1628
 # Standalone C2.01 pages only. Plugin subpages can require a parent selection.
 MENU_PAGES = {
     "setup": (690, "设定菜单"),
@@ -2938,12 +2941,16 @@ def main(argv=None):
                 result = bridge.card_rollback(args.name)
             elif args.command == "card-audit":
                 result = bridge.card_audit()
-            elif args.command == "ui-key":
-                result = bridge.ui_key(args.code)
-            elif args.command == "ui-tap":
-                result = bridge.ui_tap(args.x, args.y, args.tap_action)
-            elif args.command == "ui-goto":
-                result = bridge.ui_goto(args.page)
+            elif args.command in ("ui-key", "ui-tap", "ui-goto"):
+                source = bridge.ui_state()
+                if not source["live_page"] or source["page_id"] == OBSERVED_USB_PAGE:
+                    raise RuntimeError("An interactive menu is required. No UI input sent.")
+                if args.command == "ui-key":
+                    result = bridge.ui_key(args.code)
+                elif args.command == "ui-tap":
+                    result = bridge.ui_tap(args.x, args.y, args.tap_action)
+                else:
+                    result = bridge.ui_goto(args.page)
             elif args.command == "ui-state":
                 result = bridge.ui_state()
             elif args.command == "smoke":

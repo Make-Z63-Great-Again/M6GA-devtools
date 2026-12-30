@@ -25,7 +25,7 @@ PAGES = {**{name: row[0] for name, row in api.MENU_PAGES.items()},
 DIRECT = frozenset(api.MENU_PAGES) | {"debug"}
 PAGE_NAMES = {code: name for name, code in PAGES.items()}
 INFO_FILES = ("BOOT.BIN", "BOOTPKG.BIN", *diag.FILES, "DIAG.TXT")
-DEBUG_VERSION = "R11.6"
+DEBUG_VERSION = "R11.7"
 
 
 class InspectBridge(diag.DiagnosticBridge):
@@ -106,6 +106,8 @@ def _ui(bridge):
         # 0x7019 is the real Other Features page. Unknown stock IDs must never
         # inherit its identity or become valid sources for menu key actions.
         state["page"] = PAGE_NAMES.get(state.get("page_id"), "unmapped")
+        if state.get("page_id") == api.OBSERVED_USB_PAGE:
+            state["context"] = "usb_indicator_observed"
         if type(value.get("rows")) is int:
             state["setup_rows"] = value["rows"]
     mask = value.get("armed_mask", "")

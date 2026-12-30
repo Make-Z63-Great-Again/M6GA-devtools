@@ -15,9 +15,11 @@ import z63_debug_cli as api
 
 FILES = ("BOOTPKG.BIN", "BOOT.BIN", "GATE.CFG", "VIDRATE.CFG")
 ROOT = debug.PAGES["fenestra"]
-ROUTE = ("fenestra", "video", "photo", "fenestra")
-TARGETS = frozenset(debug.PAGES[n] for n in ROUTE)
-KEYS = frozenset(api.KEY_CODES[n] for n in ("up", "down"))
+SETUP = debug.PAGES["setup"]
+VIDEO = debug.PAGES["video-root"]
+ROUTES = {"categories": [[SETUP, 0], [ROOT, 0], [ROOT, 1]],
+          "h265": [[VIDEO, 9], [VIDEO, 10]]}
+KEYS = frozenset(api.KEY_CODES[n] for n in ("up", "down", "right", "back"))
 LIMITS = ["menu_ids_and_cursor_only", "no_live_view_or_recording_test",
           "no_screen_pixels_or_row_labels", "no_stock_format_selection"]
 
@@ -25,13 +27,12 @@ LIMITS = ["menu_ids_and_cursor_only", "no_live_view_or_recording_test",
 class RoundBridge(debug.InspectBridge):
     """No media, gate changes, card writes, confirmation keys, captures or job replay."""
     operations = frozenset((api.STATUS, api.UI_STATE, api.GATE_GET,
-                            api.FS_STAT, api.UI_GOTO, api.REMOTE_KEY))
+                            api.FS_STAT, api.REMOTE_KEY))
     deadline_seconds = 35
     keys = KEYS
 
     def _request(self, operation, **kwargs):
-        if ((operation == api.UI_GOTO and kwargs.get("arg0") not in TARGETS)
-                or (operation == api.REMOTE_KEY and kwargs.get("arg0") not in self.keys)
+        if ((operation == api.REMOTE_KEY and kwargs.get("arg0") not in self.keys)
                 or (operation == api.GATE_GET and kwargs.get("arg0") != debug.DEVELOPER_MODE)
                 or (operation == api.FS_STAT and kwargs.get("data") not in
                     {name.encode("ascii") for name in FILES})):
@@ -39,18 +40,8 @@ class RoundBridge(debug.InspectBridge):
         return super()._request(operation, **kwargs)
 
 
-class MenuOnceBridge(RoundBridge):
-    """This round can enqueue MENU exactly once. Never authorize UI_GOTO."""
-    operations = RoundBridge.operations - {api.UI_GOTO}
-    keys = frozenset((api.KEY_CODES['menu'],))
-    menu_sent = False
-
-    def _request(self, operation, **kwargs):
-        if operation == api.REMOTE_KEY:
-            if self.menu_sent or kwargs.get("arg0") != api.KEY_CODES["menu"]:
-                raise api.DebugBridgeError(5, operation)
-            self.menu_sent = True
-        return super()._request(operation, **kwargs)
+class ProbeBridge(RoundBridge):
+    operations = RoundBridge.operations - {api.REMOTE_KEY}
 
 
 def require(condition, error):
@@ -115,120 +106,115 @@ def inspect(bridge, expected, log, stage):
     return first, status["logs"]["dropped"]
 
 
-def move(bridge, state, log, *, page=None, key=None):
-    """An absolute, allowlisted page request or one verified adjacent cursor step."""
-    require((page is None) != (key is None), "invalid_move")
+def route(ui):
+    if ui.get("page_id") == api.OBSERVED_USB_PAGE:
+        return "usb_display"
+    return next((name for name, points in ROUTES.items() if list(position(ui)) in points),
+                "unsupported_start")
+
+
+def step(bridge, state, log, key, target, wanted=None):
+    """Send a single key from the verified parent, then wait for two matching reads."""
+    require(api.KEY_CODES.get(key) in KEYS, "unsafe_key")
     require(debug._developer(bridge), "developer_off")
     before = read_ui(bridge)
     require(before == state, "menu_changed_before_action")
-    page_id, row = position(before)
-    if page is not None:
-        debug._menu_identity(before)
-        require(page in ROUTE and before.get("ui_goto_confirmed"), "goto_not_supported")
-        target = debug.PAGES[page]
-        if target == page_id:
-            log("already_there", page=page, row=row)
-            return before
-        action, wanted = "goto", None
-    else:
-        require(before.get("ui_key_confirmed") and page_id == ROOT and row in (0, 1),
-                "not_at_known_cursor_pair")
-        require((row, key) in ((0, "down"), (1, "up")), "unsafe_key")
-        target, action, wanted = ROOT, key, 1 - row
-    log("intent", action=action, start=[page_id, row], target=[target, wanted])
-    if page is not None:
-        reply = bridge.ui_goto(target)
-        accepted = reply.get("accepted") and reply.get("preimage_ok")
-    else:
-        accepted = bridge.ui_key(key).get("injected")
-    log("ack", action=action, accepted=accepted)
+    debug._menu_identity(before)
+    require(before.get("ui_key_confirmed"), "key_not_supported")
+    log("intent", action=key, start=position(before), target=[target, wanted])
+    accepted = bridge.ui_key(key).get("injected")
+    log("ack", action=key, accepted=accepted)
     require(accepted is True, "action_rejected")
     last = None
-    # An acknowledgement is not proof. Only poll state, never repeat an action.
     for _ in range(12):
         time.sleep(.15)
         after = read_ui(bridge)
-        log("observe", action=action, **after)
-        actual = position(after)
-        if actual == (page_id, row) and last is None:
+        log("observe", action=key, **after)
+        if position(after) == position(before) and last is None:
             continue
+        actual = debug._menu_identity(after)
         require(actual[0] == target and (wanted is None or actual[1] == wanted),
                 "unexpected_page_or_row")
         if last == after:
-            log("verified", action=action, actual=actual)
+            log("verified", action=key, actual=actual)
             return after
         require(last is None, "cursor_changed_after_action")
         last = after
     raise debug.Stop("transition_not_confirmed")
 
 
-def menu_once(bridge, initial, expected, dropped, log):
-    """Observe one physical-style MENU event, without guessing a destination."""
-    require(position(initial) == (1628, 0), "wrong_entry_state")
-    require(initial.get("ui_key_confirmed") and debug._developer(bridge), "menu_key_not_allowed")
-    require(read_ui(bridge) == initial, "menu_changed_before_action")
-    log("intent", action="menu", start=position(initial), max_actions=1)
-    reply = bridge.ui_key("menu")
-    log("ack", action="menu", accepted=reply.get("injected"))
-    require(reply.get("injected") is True, "action_rejected")
-    observed = None
-    for _ in range(12):
-        time.sleep(.2)
-        current = debug._ui(bridge)
-        log("observe", action="menu", **current)
-        if current == observed and position(current) != position(initial):
-            break
-        observed = current
-    # No further controls, including on timeouts or unexpected pages.
-    final, final_drops = inspect(bridge, expected, log, "after")
-    require(final_drops == dropped, "new_log_drops")
-    require(final == current, "unstable_after_menu")
-    changed = position(final) != position(initial)
-    log("entry_result", changed=changed, supported=final.get("page") in debug.PAGES,
-        final=position(final))
-    require(changed, "menu_ack_no_transition")
-    debug._menu_identity(final)
-    return dict(initial=position(initial), final=position(final), actions=["menu"],
-                reached=final["page"], limits=LIMITS)
+def categories(bridge, initial, log):
+    # C2.01 setup[0] is the extension link, and root[0:2] are photo/video.
+    state = initial
+    if state["page_id"] == SETUP:
+        require(state.get("setup_rows") == 51, "unexpected_setup_layout")
+        state = step(bridge, state, log, "right", ROOT)
+    require(state["page_id"] == ROOT and state["selected_row"] in (0, 1),
+            "root_cursor_outside_first_pair")
+    origin = state["selected_row"]
+    for row in (origin, 1 - origin):
+        child = ("photo", "video")[row]
+        require(position(state) == (ROOT, row), "wrong_category_row")
+        state = step(bridge, state, log, "right", debug.PAGES[child])
+        state = step(bridge, state, log, "back", ROOT, row)
+        state = step(bridge, state, log, ("down", "up")[row], ROOT, 1 - row)
+    if initial["page_id"] == SETUP:
+        state = step(bridge, state, log, "back", SETUP, 0)
+    return state, {"observed_pages": ["fenestra", "photo", "video"]}
 
 
-def run(session, baseline, log, *, execute, start, entry=False):
+def h265(bridge, initial, log, saved):
+    # The checked C2.01 projection inserts H.265 at 10, after N-RAW at 9.
+    state = initial
+    index = diag.LEVELS.index(saved["h265_percent"])
+    if initial["selected_row"] == 9:
+        state = step(bridge, state, log, "down", VIDEO, 10)
+    for _ in range(2):
+        state = step(bridge, state, log, "right", debug.PAGES["choices"], index)
+        state = step(bridge, state, log, "back", VIDEO, 10)
+    if initial["selected_row"] == 9:
+        state = step(bridge, state, log, "up", VIDEO, 9)
+    return state, {"observed_pages": ["video-root", "choices"], "reopened_row": index}
+
+
+def run(session, baseline, log, *, execute, start):
     expected, video = reference(baseline)
-    log("plan", version=debug.DEBUG_VERSION, execute=execute or entry, start=start,
-        go=list(ROUTE) if execute else [], keys="menu_once" if entry else
-        ("one adjacent pair on extension root" if execute else "none"),
-        saved_reference=video, limits=LIMITS)
+    log("plan", version=debug.DEBUG_VERSION, execute=execute, start=start,
+        allowed_starts=ROUTES, saved_reference=video, limits=LIMITS)
     args = debug.connection_args()
     args.timeout = 6
-    factory = MenuOnceBridge if entry else RoundBridge
-    with session(args, bridge_factory=factory) as (_, _, bridge, hello):
+    factory = RoundBridge if execute else ProbeBridge
+    with session(args, bridge_factory=factory) as (transport, _, bridge, hello):
         require(diag.target_matches(hello), "wrong_or_unverified_target")
         log("target", model=hello["model"], firmware=hello["firmware"])
+        # Only report two presence flags from the DeviceInfo already read on open.
+        # No vendor device-mode command is issued and no serial number is exposed.
+        info = getattr(transport, "identity", None)
+        operations = info.get("operations") if isinstance(info, dict) else None
+        if isinstance(operations, (tuple, list)):
+            log("advertised_only", change_camera_mode=0x90C2 in operations,
+                change_application_mode=0x9435 in operations)
         initial, dropped = inspect(bridge, expected, log, "before")
-        if entry:
-            return menu_once(bridge, initial, expected, dropped, log)
+        name = route(initial)
+        log("route", name=name, position=position(initial), input_enabled=execute and name in ROUTES)
         if not execute:
-            return {"probe_only": True, "menu": position(initial), "saved_video": video}
+            return {"probe_only": True, "menu": position(initial), "saved_video": video,
+                    "route": name, "actions": 0, "navigation_verified": False}
         require(position(initial) == start, "start_position_changed")
+        require(name != "usb_display", "usb_display_no_navigation")
+        require(name in ROUTES, "unsupported_start")
         debug._menu_identity(initial)
-        state = initial
-        for name in ROUTE:
-            state = move(bridge, state, log, page=name)
-        home = state
-        require(home["selected_row"] in (0, 1), "root_cursor_outside_first_pair")
-        keys = ("down", "up") if home["selected_row"] == 0 else ("up", "down")
-        for key in keys:
-            state = move(bridge, state, log, key=key)
-        require(position(state) == position(home), "cursor_not_restored")
-        if initial["page_id"] in TARGETS and initial["page_id"] != ROOT:
-            state = move(bridge, state, log, page=initial["page"])
+        if name == "categories":
+            state, result = categories(bridge, initial, log)
+        else:
+            state, result = h265(bridge, initial, log, video)
+        require(position(state) == position(initial), "cursor_not_restored")
         final, dropped_after = inspect(bridge, expected, log, "after")
         require(position(final) == position(state), "changed_on_recheck")
         require(dropped == dropped_after, "new_log_drops")
-        return {"initial": position(initial), "final": position(final),
-                "restored_initial": position(final) == position(initial),
-                "root_cursor_restored": True, "saved_video": video,
-                "verified_pages": list(dict.fromkeys(ROUTE)), "limits": LIMITS}
+        return dict(result, route=name, initial=position(initial), final=position(final),
+                    restored_initial=True, saved_video=video, limits=LIMITS,
+                    navigation_verified=True)
 
 
 def main(argv=None, *, session=open_session):
@@ -239,18 +225,21 @@ def main(argv=None, *, session=open_session):
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--probe", action="store_true", help="Read live state without controls")
     group.add_argument("--execute", action="store_true", help="Authorized idle camera only")
-    group.add_argument("--menu-once", action="store_true",
-                       help="Explicitly authorized idle USB display at 1628/0. MENU once, then read-only.")
     args = parser.parse_args(argv)
-    if not (args.execute or args.probe or args.menu_once):
+    if not (args.execute or args.probe):
         _, video = reference(args.baseline)
-        print(json.dumps(dict(dry_run=True, route=ROUTE, saved_reference=video, limits=LIMITS)))
+        print(json.dumps(dict(dry_run=True, allowed_starts=ROUTES, saved_reference=video, limits=LIMITS)))
         return 0
     if args.log is None or (args.execute and
             (not args.start or any(n < 0 or n > 65535 for n in args.start))):
         parser.error("USB needs a new --log and execution needs --start PAGE ROW")
     with args.log.open("x", encoding="utf-8") as fp:
+        actions = 0
+
         def log(event, **data):
+            nonlocal actions
+            if event == "intent":
+                actions += 1
             row = dict(time=datetime.now(timezone.utc).isoformat(), event=event, **data)
             fp.write(json.dumps(row, ensure_ascii=False) + "\n")
             fp.flush()
@@ -258,9 +247,9 @@ def main(argv=None, *, session=open_session):
                 os.fsync(fp.fileno())
         try:
             result = run(session, args.baseline, log, execute=args.execute,
-                         start=(1628, 0) if args.menu_once else tuple(args.start or ()), entry=args.menu_once)
+                         start=tuple(args.start or ()))
         except Exception as exc:
-            details = {"kind": type(exc).__name__}
+            details = {"kind": type(exc).__name__, "attempts": actions, "navigation_verified": False}
             if isinstance(exc, debug.Stop):
                 reason = str(exc)
             elif isinstance(exc, api.DebugBridgeError):
